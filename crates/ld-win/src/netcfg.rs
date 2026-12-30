@@ -1,0 +1,197 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Changes to adapters that need an administrator. Only the broker calls these.
+
+use ld_core::ethernet::{AddressSettings, FixedAddress};
+use ld_core::{Code, LdError, Result};
+use std::net::{IpAddr, Ipv4Addr};
+use std::path::PathBuf;
+use std::process::Command;
+use windows::Win32::Foundation::*;
+use windows::Win32::NetworkManagement::IpHelper::*;
+use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+use windows::Win32::Storage::FileSystem::*;
+use windows::Win32::System::IO::DeviceIoControl;
+use windows::Win32::System::Ioctl::*;
+use windows::core::{GUID, HSTRING, PWSTR};
+
+use crate::util::{Ctx, Handle, parse_guid, read_pwstr, wide, win32};
+
+fn guid(text: &str) -> Result<GUID> {
+    parse_guid(text).ok_or_else(|| LdError::new(Code::BadRequest, "That is not a network adapter."))
+}
+
+/// The name servers set by hand, comma separated. Empty means automatic.
+pub fn name_servers(adapter: &str, v6: bool) -> Result<String> {
+    let mut s = DNS_INTERFACE_SETTINGS { Version: 1, Flags: u64::from(if v6 { DNS_SETTING_IPV6 } else { 0 }), ..Default::default() };
+    win32(unsafe { GetInterfaceDnsSettings(guid(adapter)?, &mut s) }.0, "read the name servers")?;
+    // SAFETY: Windows filled the struct, and it is freed after the copy.
+    unsafe {
+        let text = read_pwstr(s.NameServer);
+        FreeInterfaceDnsSettings(&mut s);
+        Ok(text)
+    }
+}
+
+pub fn set_name_servers(adapter: &str, v6: bool, servers: &str) -> Result<()> {
+    let mut list = wide(servers);
+    let s = DNS_INTERFACE_SETTINGS {
+        Version: 1,
+        Flags: u64::from(DNS_SETTING_NAMESERVER | if v6 { DNS_SETTING_IPV6 } else { 0 }),
+        NameServer: PWSTR(list.as_mut_ptr()),
+        ..Default::default()
+    };
+    win32(unsafe { SetInterfaceDnsSettings(guid(adapter)?, &s) }.0, "change the name servers")
+}
+
+/// Where LinkDeck keeps the servers an adapter had before its lookups went to the guard.
+pub fn saved_name_servers(adapter: &str) -> Option<Vec<IpAddr>> {
+    let text = crate::registry::read(&format!("dns.{adapter}"))?;
+    Some(text.split([',', ' ']).filter_map(|s| s.trim().parse().ok()).collect())
+}
+
+/// The settings a person chose for this adapter. The guard's own address never counts as one.
+pub fn current(a: &crate::net::Adapter) -> AddressSettings {
+    let fixed = a.ipv4().filter(|_| !a.dhcp).map(|(address, prefix)| FixedAddress { address, prefix, gateway: a.gateway4() });
+    let by_hand = || [false, true].iter().flat_map(|v6| name_servers(&a.guid, *v6).unwrap_or_default().split([',', ' ']).filter_map(|s| s.parse().ok()).collect::<Vec<IpAddr>>()).collect();
+    AddressSettings { fixed, name_servers: saved_name_servers(&a.guid).unwrap_or_else(by_hand) }
+}
+
+/// The name servers the guard passes lookups to: the ones set by hand, or the ones the network handed out.
+pub fn upstream(a: &crate::net::Adapter) -> Vec<IpAddr> {
+    let direct: Vec<IpAddr> = a.name_servers.iter().copied().filter(|s| !s.is_loopback()).collect();
+    if !direct.is_empty() {
+        return direct;
+    }
+    let saved = saved_name_servers(&a.guid).unwrap_or_default();
+    if !saved.is_empty() {
+        return saved;
+    }
+    // Windows keeps the network's own answer here, also while another server is set.
+    let key = format!(r"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\{}", a.guid);
+    let text = crate::registry::machine(&key, "DhcpNameServer").unwrap_or_default();
+    text.split([',', ' ']).filter_map(|s| s.parse().ok()).collect()
+}
+
+/// Runs Windows' own `netsh` by full path. Every argument is built from typed values, never from text of the caller.
+fn netsh(args: &[String]) -> Result<()> {
+    use std::os::windows::process::CommandExt;
+    const NO_WINDOW: u32 = 0x0800_0000;
+    let root = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()));
+    let out = Command::new(root.join(r"System32\netsh.exe")).args(args).creation_flags(NO_WINDOW).output();
+    match out {
+        Ok(o) if o.status.success() => Ok(()),
+        // DHCP that is on already is reported as a failure.
+        Ok(o) if String::from_utf8_lossy(&o.stdout).contains("DHCP") && args.contains(&"source=dhcp".to_string()) => Ok(()),
+        _ => Err(LdError::new(Code::Windows, "Windows did not accept the new address. The old one is still in use.")),
+    }
+}
+
+fn mask(prefix: u8) -> Ipv4Addr {
+    Ipv4Addr::from_bits(if prefix == 0 { 0 } else { u32::MAX << (32 - prefix.min(32)) })
+}
+
+/// Sets a fixed or automatic IPv4 address. The IP Helper calls lose the address at a restart, `netsh` keeps it.
+pub fn set_address(index: u32, adapter: &str, settings: &AddressSettings) -> Result<()> {
+    settings.check().map_err(|m| LdError::new(Code::BadRequest, m))?;
+    let mut args: Vec<String> = ["interface", "ipv4", "set", "address"].map(String::from).to_vec();
+    args.push(format!("name={index}"));
+    match &settings.fixed {
+        None => args.push("source=dhcp".into()),
+        Some(f) => {
+            args.extend(["source=static".into(), format!("address={}", f.address), format!("mask={}", mask(f.prefix))]);
+            args.push(f.gateway.map_or("gateway=none".into(), |g| format!("gateway={g}")));
+        }
+    }
+    netsh(&args)?;
+    let join = |v6: bool| settings.name_servers.iter().filter(|s| s.is_ipv6() == v6).map(ToString::to_string).collect::<Vec<_>>().join(",");
+    set_name_servers(adapter, false, &join(false))?;
+    set_name_servers(adapter, true, &join(true))
+}
+
+/// Lower wins. `None` lets Windows decide again.
+pub fn set_priority(index: u32, metric: Option<u32>) -> Result<()> {
+    for family in [AF_INET, AF_INET6] {
+        let mut row = MIB_IPINTERFACE_ROW::default();
+        // SAFETY: the row is initialised, then names the adapter by family and index.
+        unsafe {
+            InitializeIpInterfaceEntry(&mut row);
+            row.Family = family;
+            row.InterfaceIndex = index;
+            if GetIpInterfaceEntry(&mut row).0 != 0 {
+                continue; // this protocol is off on the adapter
+            }
+            row.UseAutomaticMetric = metric.is_none().into();
+            row.Metric = metric.unwrap_or(0);
+            row.SitePrefixLength = 0; // Windows rejects the value it returned itself
+            win32(SetIpInterfaceEntry(&mut row).0, "change which connection wins")?;
+        }
+    }
+    Ok(())
+}
+
+/// Lets Windows switch a network or Bluetooth adapter off to save power, or not.
+pub fn set_power_saving(instance: &str, on: bool) -> Result<()> {
+    use windows::Win32::Devices::DeviceAndDriverInstallation::*;
+    use windows::Win32::System::Registry::*;
+    let d = crate::usb::locate(instance)?;
+    let mut key = HKEY::default();
+    // SAFETY: the driver key of an existing device is opened, one value is set, and the key is closed.
+    unsafe {
+        let rc = CM_Open_DevNode_Key(d, KEY_SET_VALUE.0, 0, RegDisposition_OpenExisting, &mut key, CM_REGISTRY_SOFTWARE);
+        if rc != CR_SUCCESS {
+            return Err(LdError::windows(rc.0, "This adapter has no power setting."));
+        }
+        // 0x18 clears “allow the computer to turn off this device”.
+        let value: u32 = if on { 0 } else { 0x18 };
+        let rc = RegSetValueExW(key, windows::core::h!("PnPCapabilities"), None, REG_DWORD, Some(&value.to_le_bytes()));
+        let _ = RegCloseKey(key);
+        win32(rc.0, "change the power setting")
+    }
+}
+
+/// Flushes a removable drive and takes it offline, so it is safe to unplug.
+/// The lock fails while a program still has files open, and then nothing is changed.
+pub fn volume_offline(letter: char) -> Result<()> {
+    if !letter.is_ascii_alphabetic() {
+        return Err(LdError::new(Code::BadRequest, "That is not a drive letter."));
+    }
+    let system = std::env::var("SystemDrive").unwrap_or_default();
+    if system.starts_with(letter.to_ascii_uppercase()) || system.starts_with(letter.to_ascii_lowercase()) {
+        return Err(LdError::new(Code::Blocked, "That is the Windows drive, so LinkDeck does not touch it."));
+    }
+    let open = unsafe {
+        CreateFileW(&HSTRING::from(format!(r"\\.\{letter}:")), GENERIC_READ.0 | GENERIC_WRITE.0, FILE_SHARE_READ | FILE_SHARE_WRITE, None, OPEN_EXISTING, FILE_FLAGS_AND_ATTRIBUTES(0), None)
+    };
+    let h = Handle(open.ctx("open the drive")?);
+    // Internal disks also answer these calls, so ask the driver first.
+    let mut hot = STORAGE_HOTPLUG_INFO::default();
+    let n = size_of_val(&hot) as u32;
+    unsafe { DeviceIoControl(h.0, IOCTL_STORAGE_GET_HOTPLUG_INFO, None, 0, Some((&raw mut hot).cast()), n, Some(&mut 0), None) }.ctx("read the drive's type")?;
+    if hot.MediaRemovable == 0 && hot.DeviceHotplug == 0 {
+        return Err(LdError::new(Code::Blocked, "That drive is built in, so LinkDeck does not take it offline."));
+    }
+    let control = |code| unsafe { DeviceIoControl(h.0, code, None, 0, None, 0, Some(&mut 0), None) };
+    let _ = unsafe { FlushFileBuffers(h.0) };
+    control(FSCTL_LOCK_VOLUME).map_err(|_| LdError::new(Code::Busy, "A program still has files open on this drive. Close it, or shut the PC down before unplugging."))?;
+    control(FSCTL_DISMOUNT_VOLUME).ctx("take the drive offline")?;
+    control(IOCTL_VOLUME_OFFLINE).ctx("take the drive offline")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn masks() {
+        assert_eq!(mask(24).to_string(), "255.255.255.0");
+        assert_eq!(mask(30).to_string(), "255.255.255.252");
+    }
+
+    #[test]
+    fn the_windows_drive_and_nonsense_are_refused() {
+        assert_eq!(volume_offline('C').unwrap_err().code, Code::Blocked);
+        assert_eq!(volume_offline('c').unwrap_err().code, Code::Blocked);
+        assert_eq!(volume_offline('\\').unwrap_err().code, Code::BadRequest);
+        assert!(guid("eth0 & calc").is_err());
+    }
+}

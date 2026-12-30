@@ -1,0 +1,76 @@
+# A tag such as v0.2.0 makes a draft release. A maintainer looks at it and publishes it by hand.
+name: Release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: read
+env:
+  RUST_TOOLCHAIN: "1.101.0"
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, name: x64 }
+          - { os: windows-11-arm, target: aarch64-pc-windows-msvc, name: arm64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: |
+          rustup toolchain install $env:RUST_TOOLCHAIN --profile minimal --target ${{ matrix.target }}
+          rustup default $env:RUST_TOOLCHAIN
+      - name: The tag must match the version in Cargo.toml
+        run: |
+          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          if ("v$version" -ne $env:GITHUB_REF_NAME) { throw "The tag is $env:GITHUB_REF_NAME, and Cargo.toml says $version." }
+      - run: cargo test --locked --workspace --features ld-store/bundled --target ${{ matrix.target }}
+      - run: cargo build --release --locked --workspace --features ld-store/bundled --target ${{ matrix.target }}
+      - name: Pack
+        run: |
+          $out = "LinkDeck-$env:GITHUB_REF_NAME-${{ matrix.name }}"
+          New-Item -ItemType Directory $out | Out-Null
+          foreach ($p in 'ld-ui.exe', 'ld-agent.exe', 'ld.exe', 'ld-broker.exe', 'ld-guard.exe') { Copy-Item "target\${{ matrix.target }}\release\$p" $out }
+          Copy-Item LICENSE, LICENSE-EXCEPTION.md, scripts\install.ps1, scripts\uninstall.ps1 $out
+          cargo tree --locked --workspace --edges normal,build --target ${{ matrix.target }} --prefix none --format '{p} {l} {r}' | Sort-Object -Unique | Set-Content "$out\THIRD-PARTY.txt" -Encoding utf8
+          # Most of these licenses ask that their text goes along with the program.
+          $all = (cargo metadata --locked --format-version 1 --filter-platform ${{ matrix.target }} | ConvertFrom-Json).packages | Where-Object source
+          foreach ($p in $all) {
+            $texts = Get-ChildItem (Split-Path $p.manifest_path) -File | Where-Object Name -Match '^(LICEN[CS]E|COPYING|NOTICE|UNLICENSE)'
+            if ($texts) { $texts | Copy-Item -Destination (New-Item -ItemType Directory "$out\licenses\$($p.name)-$($p.version)") }
+          }
+          & "$out\ld.exe" version
+          if ($LASTEXITCODE) { throw 'The packed program does not start.' }
+          Compress-Archive "$out\*" "$out.zip"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.name }}
+          path: LinkDeck-*.zip
+          if-no-files-found: error
+
+  draft:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: files
+          merge-multiple: true
+      - name: Add the source of this exact tag, and checksums
+        run: |
+          git archive --format=zip --prefix="LinkDeck-$GITHUB_REF_NAME/" -o "files/LinkDeck-$GITHUB_REF_NAME-source.zip" "$GITHUB_REF_NAME"
+          cd files && sha256sum ./*.zip > SHA256SUMS.txt
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: files/*.zip
+      - run: gh release create "$GITHUB_REF_NAME" files/* --draft --prerelease --title "LinkDeck $GITHUB_REF_NAME" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

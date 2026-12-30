@@ -1,0 +1,87 @@
+[package]
+name = "ld-win"
+description = "Every Windows call LinkDeck makes, and all of its unsafe code."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ld-core.workspace = true
+ld-res.workspace = true
+windows-core = { workspace = true }
+
+[dependencies.windows]
+workspace = true
+features = [
+  "Devices_Bluetooth",
+  "Devices_Bluetooth_GenericAttributeProfile",
+  "Devices_Enumeration",
+  "Devices_Geolocation",
+  "Devices_Radios",
+  "Foundation_Collections",
+  "Foundation_Metadata",
+  "Networking_Connectivity",
+  "Networking_NetworkOperators",
+  "Security_Authorization_AppCapabilityAccess",
+  "Storage_Streams",
+  "UI_ViewManagement",
+  "Win32_Devices_Bluetooth",
+  "Win32_Devices_DeviceAndDriverInstallation",
+  "Win32_Devices_Display",
+  "Win32_Devices_FunctionDiscovery",
+  "Win32_Devices_Properties",
+  "Win32_Devices_Usb",
+  "Win32_Graphics_Dwm",
+  "Win32_Graphics_Gdi",
+  "Win32_Media_Audio",
+  "Win32_Media_KernelStreaming",
+  "Win32_NetworkManagement_IpHelper",
+  "Win32_NetworkManagement_Ndis",
+  "Win32_NetworkManagement_WiFi",
+  "Win32_NetworkManagement_WindowsFilteringPlatform",
+  "Win32_Networking_NetworkListManager",
+  "Win32_Networking_WinHttp",
+  "Win32_Networking_WinSock",
+  "Win32_Security_Authorization",
+  "Win32_Security_Cryptography",
+  "Win32_Security_Cryptography_Catalog",
+  "Win32_Security_Cryptography_Sip",
+  "Win32_Security_WinTrust",
+  "Win32_Storage_EnhancedStorage",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Com_StructuredStorage",
+  "Win32_System_DataExchange",
+  "Win32_System_Diagnostics_Etw",
+  "Win32_System_EventLog",
+  "Win32_System_Console",
+  "Win32_System_IO",
+  "Win32_System_Ioctl",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Memory",
+  "Win32_System_Pipes",
+  "Win32_System_Power",
+  "Win32_System_ProcessStatus",
+  "Win32_System_Registry",
+  "Win32_System_RemoteDesktop",
+  "Win32_System_Restore",
+  "Win32_System_Rpc",
+  "Win32_System_Services",
+  "Win32_System_SystemServices",
+  "Win32_System_Threading",
+  "Win32_System_Time",
+  "Win32_System_Variant",
+  "Win32_UI_Accessibility",
+  "Win32_UI_HiDpi",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_Shell",
+  "Win32_UI_Shell_Common",
+  "Win32_UI_Shell_PropertiesSystem",
+  "Win32_UI_WindowsAndMessaging",
+]
+
+# The one crate that may hold unsafe code. Each block says why it is sound, or wraps a single call.
+[lints.rust]
+unsafe_code = "allow"
+unsafe_op_in_unsafe_fn = "warn"

@@ -1,0 +1,33 @@
+name: Tell us how your hardware does
+description: For the public table of radios that work well, partly or not at all
+labels: [hardware]
+body:
+  - type: input
+    id: device
+    attributes:
+      label: Which radio, adapter or device?
+      placeholder: Intel AX211, driver 23.90.0.8
+    validations:
+      required: true
+  - type: dropdown
+    id: result
+    attributes:
+      label: How well does it work with LinkDeck?
+      options: [Everything I tried works, Some things work, It does not work]
+    validations:
+      required: true
+  - type: textarea
+    id: tried
+    attributes:
+      label: What did you try?
+      placeholder: Connect, disconnect, details, battery level
+    validations:
+      required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: Output of "ld report"
+      description: Names and addresses are replaced by codes. Read it before you paste it.
+      render: text
+    validations:
+      required: true

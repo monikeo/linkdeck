@@ -1,0 +1,24 @@
+[package]
+name = "ld-agent"
+description = "LinkDeck's background program: it owns the state, the tray icon and every command."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+bundled = ["ld-store/bundled"]
+
+[dependencies]
+ld-core.workspace = true
+ld-ipc.workspace = true
+ld-store.workspace = true
+ld-win.workspace = true
+toml.workspace = true
+
+[build-dependencies]
+ld-res.workspace = true
+
+[lints]
+workspace = true

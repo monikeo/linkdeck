@@ -1,0 +1,16 @@
+[package]
+name = "ld-ipc"
+description = "The messages between LinkDeck's programs, and how they travel over a pipe."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ld-core.workspace = true
+serde.workspace = true
+postcard.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,695 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! The two services: the broker for rare admin actions, the guard for traffic and website blocking.
+
+use crate::engine::Msg;
+use crate::shared::Shared;
+use ld_core::blocklist::{ListSize, Range, normalize, valid_name};
+use ld_core::command::{BlockTarget, Connection, GuardStatus, Reply, Rule as Row};
+use ld_core::traffic::{Alert, Bytes, short_name, unusual_upload};
+use ld_core::model::Subject;
+use ld_core::text::counted;
+use ld_core::{Code, LdError, Result};
+use ld_ipc::broker::{self, Action, AdapterChange, RemoveRules, Rule, program_path_ok};
+use ld_ipc::guard::{Answer, Call, Config, Request, Response};
+use ld_ipc::{MAJOR, recv, send};
+use ld_win::net::{self, AdapterKind};
+use ld_win::pipe::{self, Pipe};
+use ld_win::registry::install_number;
+use ld_win::service::{self, Status};
+use ld_win::system::now;
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
+
+/// How the rule with the public list of bad networks appears among the user's own rules.
+const BAD_NETWORKS: &str = "Known bad networks (Spamhaus DROP)";
+
+fn lost(what: &str) -> impl Fn(std::io::Error) -> LdError + '_ {
+    move |e| match e.kind() {
+        std::io::ErrorKind::TimedOut => LdError::new(Code::Timeout, format!("LinkDeck's {what} did not answer in time.")),
+        _ => LdError::new(Code::Windows, format!("The connection to LinkDeck's {what} broke. Try again.")),
+    }
+}
+
+fn open(name: &'static str, pipe_name: &str, what: &str, missing: Code, start: bool) -> Result<Pipe> {
+    match service::status(name) {
+        Status::Missing => {
+            let text = format!("This needs LinkDeck's {what}, which a portable copy does not have. Install LinkDeck on this PC to use it.");
+            return Err(LdError::new(missing, text));
+        }
+        Status::Running => {}
+        _ if start => service::start(name)?,
+        _ => return Err(LdError::new(missing, format!("LinkDeck's {what} is not running."))),
+    }
+    let p = pipe::connect(pipe_name, Duration::from_secs(5)).map_err(lost(what))?;
+    // Any program could have made a pipe with this name first. Only a Windows service may own it.
+    if !p.owned_by_service() {
+        return Err(LdError::new(Code::Blocked, format!("Another program pretends to be LinkDeck's {what}. LinkDeck did not talk to it.")));
+    }
+    Ok(p)
+}
+
+/// Asks the broker for one of its ten actions. It may show its own question first.
+pub fn broker(action: Action) -> Result<broker::Answer> {
+    let request = broker::Request::new(action);
+    request.check()?;
+    let mut p = open(service::BROKER, pipe::BROKER, "helper service", Code::NeedsBroker, true)?;
+    p.timeout = Some(Duration::from_secs(u64::from(broker::ANSWER_TIME) + 20));
+    send(&mut p, &request).map_err(lost("helper service"))?;
+    recv::<broker::Response>(&mut p).map_err(lost("helper service"))?
+}
+
+fn guard_pipe() -> Result<Pipe> {
+    let mut p = open(service::GUARD, pipe::GUARD, "guard", Code::NeedsGuard, false)?;
+    p.timeout = Some(Duration::from_secs(5));
+    Ok(p)
+}
+
+fn ask(p: &mut Pipe, r: Request) -> Result<Answer> {
+    let call: Call = (MAJOR, r);
+    send(p, &call).map_err(lost("guard"))?;
+    recv::<Response>(p).map_err(lost("guard"))?
+}
+
+fn guard(r: Request) -> Result<Answer> {
+    let mut p = guard_pipe()?;
+    if matches!(r, Request::UpdateLists | Request::BadNetworks) {
+        p.timeout = Some(Duration::from_secs(100));
+    }
+    ask(&mut p, r)
+}
+
+pub fn status() -> GuardStatus {
+    match guard(Request::Status) {
+        Ok(Answer::Status(s)) => s,
+        _ => GuardStatus { installed: service::status(service::GUARD) != Status::Missing, ..GuardStatus::default() },
+    }
+}
+
+// ---- Settings that reach the guard -------------------------------------------------------------
+
+fn config(s: &Shared) -> Config {
+    let x = s.settings();
+    let now = now();
+    let mut block: Vec<String> = s.store().rules().unwrap_or_default().into_iter().filter_map(|r| if let BlockTarget::Site(n) = r.target { Some(n) } else { None }).collect();
+    let mut allow = x.allow_sites;
+    let exceptions = {
+        let mut e = s.exceptions.lock().unwrap();
+        e.retain(|e| e.1 > now);
+        e.iter().map(|e| e.0.clone()).collect::<Vec<_>>()
+    };
+    // An exception for a moment also beats the user's own rule for the same name.
+    block.retain(|b| !exceptions.contains(b));
+    allow.extend(exceptions);
+    Config { traffic: x.traffic, websites: x.websites, threats: x.threat_list, bad_networks: x.bad_networks, block, allow, name_server: x.name_server }
+}
+
+/// Sends the current settings to the guard, if it runs.
+pub fn configure(s: &Shared) -> Result<()> {
+    if service::status(service::GUARD) == Status::Running {
+        let c = config(s);
+        let websites = c.websites;
+        guard(Request::Configure(c))?;
+        if websites {
+            clear_names(s);
+        }
+    }
+    Ok(())
+}
+
+/// Windows remembers the address of a site for minutes or hours. Without this, a site that was just visited
+/// would stay open after it was blocked. The new rule counts either way, so trouble here is only noted.
+fn clear_names(s: &Shared) {
+    if let Err(e) = broker(Action::Adapter(AdapterChange::ClearNames)) {
+        s.log(&format!("name cache not cleared: {}", e.code.as_str()));
+    }
+}
+
+/// Switches the guard's two halves. With both off, the service stops and costs nothing.
+pub fn set_guard(s: &Arc<Shared>, traffic: bool, websites: bool) -> Result<Reply> {
+    let before = s.settings();
+    let running = service::status(service::GUARD) == Status::Running;
+    if (traffic || websites) && !running {
+        broker(Action::Guard { on: true })?;
+    }
+    let save = |t: bool, w: bool| {
+        s.change_settings(|x| {
+            (x.traffic, x.websites) = (t, w);
+            Ok(())
+        })
+    };
+    save(traffic, websites)?;
+    configure(s)?;
+    if websites && !before.websites
+        && let Err(e) = send_names_to_guard() {
+            // Half a change would count as “on” while nothing is blocked.
+            let _ = broker(Action::Adapter(AdapterChange::RestoreNames));
+            save(traffic, false)?;
+            configure(s)?;
+            return Err(e);
+        }
+    if !websites && before.websites {
+        broker(Action::Adapter(AdapterChange::RestoreNames))?;
+    }
+    if !traffic && !websites && running {
+        broker(Action::Guard { on: false })?;
+    }
+    announce(s, None);
+    follow_guard(s);
+    Ok(Reply::Done(
+        match (traffic, websites) {
+            (true, true) => "LinkDeck counts traffic per program and refuses names on your lists.",
+            (true, false) => "LinkDeck counts traffic per program. Website blocking is off.",
+            (false, true) => "LinkDeck refuses names on your lists. Traffic per program is off.",
+            (false, false) => "The guard is off, and your earlier name servers are back.",
+        }
+        .into(),
+    ))
+}
+
+/// Every real adapter, also one that is not connected now, so a cable plugged in later is covered too.
+fn send_names_to_guard() -> Result<()> {
+    for a in net::adapters()?.into_iter().filter(|a| matches!(a.kind, AdapterKind::Wifi | AdapterKind::Ethernet)) {
+        broker(Action::Adapter(AdapterChange::GuardNames { adapter: a.guid }))?;
+    }
+    Ok(())
+}
+
+// ---- Block rules -------------------------------------------------------------------------------
+
+/// Tells the tray menu and the state thread whether anything is blocked.
+fn announce(s: &Shared, paused_until: Option<i64>) {
+    let on = s.settings().websites || s.store().rules().is_ok_and(|r| !r.is_empty());
+    s.post(Msg::Blocking { on, paused_until });
+}
+
+fn is_filter(t: &BlockTarget) -> bool {
+    !matches!(t, BlockTarget::Site(_))
+}
+
+/// Checks the text and gives it one spelling, so the same rule is not added twice.
+fn tidy(target: BlockTarget) -> Result<BlockTarget> {
+    let bad = |m: String| LdError::new(Code::BadRequest, m);
+    Ok(match target {
+        BlockTarget::App(p) => {
+            let p = p.trim().trim_matches('"').replace('/', "\\");
+            if !program_path_ok(&p) {
+                return Err(bad("Give the whole path of a program on this PC, such as C:\\Tools\\x.exe.".into()));
+            }
+            BlockTarget::App(p)
+        }
+        BlockTarget::Address(a) => {
+            let a = a.trim();
+            if a == BAD_NETWORKS {
+                return Ok(BlockTarget::Address(a.into()));
+            }
+            let text = a.parse::<IpAddr>().map(|i| i.to_string()).or_else(|_| a.parse::<Range>().map(|r| r.to_string()));
+            BlockTarget::Address(text.map_err(|_| bad(format!("“{a}” is not an address. Use 203.0.113.7 or a range such as 203.0.113.0/24.")))?)
+        }
+        BlockTarget::Site(n) => {
+            let n = n.trim();
+            let host = n.split_once("://").map_or(n, |x| x.1).split(['/', ':']).next().unwrap_or_default();
+            let name = normalize(host);
+            if !valid_name(&name) {
+                return Err(bad(format!("“{n}” is not a website name. Use a name such as example.com.")));
+            }
+            BlockTarget::Site(name)
+        }
+    })
+}
+
+/// An uninstall removes the rules from Windows, but this list stays with the user's data. After the next
+/// install it would promise blocks that do not exist, so those rules leave the list too.
+pub fn forget_lost_rules(s: &Shared) {
+    let install = install_number();
+    if install == 0 && service::status(service::BROKER) != Status::Missing {
+        // The services are there but have no number, so nothing is certain. A block too many in the list
+        // can be removed there. One that is missing could not.
+        return;
+    }
+    let gone = s.store().forget_rules(install).unwrap_or(0);
+    if gone == 0 {
+        return;
+    }
+    let networks = |x: &mut ld_core::settings::Settings| {
+        x.bad_networks = false;
+        Ok(())
+    };
+    if let Err(e) = s.change_settings(networks) {
+        s.log(&format!("settings not saved: {}", e.code.as_str()));
+    }
+    s.log(&format!("{gone} block rules of an earlier installation are gone"));
+    let title = "Old block rules no longer apply".into();
+    s.post(Msg::Notice { about: "rules".into(), title, text: format!("LinkDeck was uninstalled in between, which removed {} from Windows. Block again what you still want blocked.", if gone == 1 { "1 rule".into() } else { format!("{gone} rules") }) });
+}
+
+pub fn block(s: &Arc<Shared>, target: BlockTarget, seconds: Option<u64>) -> Result<Reply> {
+    let target = tidy(target)?;
+    if s.store().find_rule(&target)?.is_some() {
+        return Ok(Reply::Done(format!("{} is blocked already.", label(&target))));
+    }
+    let expires = seconds.map(|n| now() + n as i64);
+    let filters = match &target {
+        BlockTarget::App(p) => {
+            if !Path::new(p).exists() {
+                return Err(LdError::new(Code::NotFound, format!("There is no program at {p}.")));
+            }
+            add_filter(Rule::App(p.clone()))?
+        }
+        BlockTarget::Address(a) => match a.parse::<IpAddr>() {
+            Ok(ip) => add_filter(Rule::Address(ip))?,
+            Err(_) => add_filter(Rule::Range(a.parse().map_err(|_| LdError::new(Code::BadRequest, format!("“{a}” is not an address.")))?))?,
+        },
+        BlockTarget::Site(_) => {
+            if !s.settings().websites {
+                return Err(LdError::new(Code::NeedsGuard, "Website blocking is off. Turn it on under Traffic first."));
+            }
+            vec![]
+        }
+    };
+    let saved = s.store().add_rule(install_number(), &target, &filters, now(), expires);
+    let done = saved.and_then(|id| if is_filter(&target) { Ok(id) } else { configure(s).map(|()| id).inspect_err(|_| drop(s.store().remove_rule(id))) });
+    if let Err(e) = done {
+        // A filter nobody has on record could never be removed from the window.
+        if !filters.is_empty() {
+            let _ = broker(Action::RemoveRules(RemoveRules::These(filters)));
+        }
+        return Err(e);
+    }
+    announce(s, None);
+    let until = seconds.map(|n| format!(" for {}", duration_text(n))).unwrap_or_default();
+    let open = if is_filter(&target) { " Connections that are open already stay until they close." } else { "" };
+    Ok(Reply::Done(format!("{} is blocked{until}.{open}", label(&target))))
+}
+
+fn add_filter(rule: Rule) -> Result<Vec<u64>> {
+    match broker(Action::AddRule(rule))? {
+        broker::Answer::Rules(ids) => Ok(ids),
+        _ => Err(LdError::new(Code::Protocol, "LinkDeck's helper service gave an unexpected answer.")),
+    }
+}
+
+fn label(t: &BlockTarget) -> String {
+    match t {
+        BlockTarget::App(p) => short_name(p).into(),
+        BlockTarget::Address(a) | BlockTarget::Site(a) => a.clone(),
+    }
+}
+
+fn duration_text(seconds: u64) -> String {
+    let (n, unit) = match seconds {
+        s if s % 86_400 == 0 => (s / 86_400, "day"),
+        s if s % 3_600 == 0 => (s / 3_600, "hour"),
+        s if s % 60 == 0 => (s / 60, "minute"),
+        s => (s, "second"),
+    };
+    format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
+}
+
+pub fn unblock(s: &Arc<Shared>, target: BlockTarget, seconds: Option<u64>) -> Result<Reply> {
+    let target = tidy(target)?;
+    let rule = s.store().find_rule(&target)?;
+    if let (BlockTarget::Site(name), Some(n)) = (&target, seconds) {
+        s.exceptions.lock().unwrap().push((name.clone(), now() + n as i64));
+        configure(s)?;
+        announce(s, None);
+        return Ok(Reply::Done(format!("{name} is allowed for {}.", duration_text(n))));
+    }
+    if seconds.is_some() {
+        return Err(LdError::new(Code::BadRequest, "Only a website can be allowed for a while. Use “Pause all blocking” for programs and addresses."));
+    }
+    match (rule, &target) {
+        (Some(r), _) => {
+            if !r.filters.is_empty() {
+                broker(Action::RemoveRules(RemoveRules::These(r.filters)))?;
+            }
+            s.store().remove_rule(r.id)?;
+            if !is_filter(&target) {
+                configure(s)?;
+            } else if target == BlockTarget::Address(BAD_NETWORKS.into()) {
+                s.change_settings(|x| {
+                    x.bad_networks = false;
+                    Ok(())
+                })?;
+            }
+        }
+        // The name is on a public list, so the user's own exception is what helps.
+        (None, BlockTarget::Site(name)) if who_blocks(s, name).is_some() => {
+            s.change_settings(|x| {
+                x.allow_sites.push(name.clone());
+                Ok(())
+            })?;
+            configure(s)?;
+        }
+        _ => return Err(LdError::new(Code::NotFound, format!("LinkDeck does not block {}.", label(&target)))),
+    }
+    *s.own_block.lock().unwrap() = None;
+    announce(s, None);
+    Ok(Reply::Done(format!("{} is allowed again.", label(&target))))
+}
+
+pub fn list(s: &Shared) -> Result<Reply> {
+    let kind = |t: &BlockTarget| match t {
+        BlockTarget::App(_) => "program",
+        BlockTarget::Address(_) => "address",
+        BlockTarget::Site(_) => "website",
+    };
+    let rules = s
+        .store()
+        .rules()?
+        .into_iter()
+        .map(|r| {
+            let (BlockTarget::App(target) | BlockTarget::Address(target) | BlockTarget::Site(target)) = &r.target;
+            Row { id: r.id, kind: kind(&r.target).into(), target: target.clone(), expires_at: r.expires_at }
+        })
+        .collect();
+    Ok(Reply::Blocks { rules, guard: status() })
+}
+
+pub fn pause(s: &Shared, seconds: u64) -> Result<Reply> {
+    if !(1..=86_400).contains(&seconds) {
+        return Err(LdError::new(Code::BadRequest, "Blocking can be paused for up to 24 hours. After that it resumes by itself."));
+    }
+    let (filters, websites) = (s.store().rules()?.iter().any(|r| is_filter(&r.target)), s.settings().websites);
+    if !filters && !websites {
+        return Ok(Reply::Done("Nothing is blocked right now.".into()));
+    }
+    if filters {
+        broker(Action::RemoveRules(RemoveRules::Pause { seconds }))?;
+    }
+    if websites {
+        guard(Request::Pause { seconds })?;
+        clear_names(s);
+    }
+    announce(s, Some(now() + seconds as i64));
+    Ok(Reply::Done(format!("All blocking is paused for {}. It resumes by itself.", duration_text(seconds))))
+}
+
+pub fn resume(s: &Shared) -> Result<Reply> {
+    if s.store().rules()?.iter().any(|r| is_filter(&r.target)) {
+        broker(Action::RemoveRules(RemoveRules::Resume))?;
+    }
+    if s.settings().websites {
+        guard(Request::Resume)?;
+        clear_names(s);
+    }
+    announce(s, None);
+    Ok(Reply::Done("Blocking is on again.".into()))
+}
+
+/// The big button for someone in trouble: afterwards nothing of LinkDeck blocks anything.
+pub fn clear(s: &Shared) -> Result<Reply> {
+    if s.store().rules()?.iter().any(|r| is_filter(&r.target)) || service::status(service::BROKER) != Status::Missing {
+        broker(Action::RemoveRules(RemoveRules::All))?;
+    }
+    s.store().clear_rules()?;
+    s.exceptions.lock().unwrap().clear();
+    s.change_settings(|x| {
+        x.bad_networks = false;
+        x.threat_list = ListSize::Off;
+        Ok(())
+    })?;
+    configure(s)?;
+    announce(s, None);
+    Ok(Reply::Done("Every block rule is removed, and the public lists are off. LinkDeck blocks nothing now.".into()))
+}
+
+pub fn update_lists(s: &Shared) -> Result<Reply> {
+    let Answer::Updated { names, networks, note } = guard(Request::UpdateLists)? else {
+        return Err(LdError::new(Code::Protocol, "The guard gave an unexpected answer."));
+    };
+    if s.settings().bad_networks {
+        update_bad_networks(s)?;
+    }
+    let more = note.map(|n| format!(" {n}")).unwrap_or_default();
+    Ok(Reply::Done(format!("The lists are up to date: {} site names and {} networks.{more}", counted(names), counted(networks))))
+}
+
+/// Puts the newest list of bad networks into one Windows rule, and only then removes the old one.
+fn update_bad_networks(s: &Shared) -> Result<()> {
+    let Answer::BadNetworks(list) = guard(Request::BadNetworks)? else {
+        return Err(LdError::new(Code::Protocol, "The guard gave an unexpected answer."));
+    };
+    let target = BlockTarget::Address(BAD_NETWORKS.into());
+    let old = s.store().find_rule(&target)?;
+    let ids = add_filter(Rule::BadNetworks(list))?;
+    if let Some(r) = old {
+        broker(Action::RemoveRules(RemoveRules::These(r.filters)))?;
+        s.store().remove_rule(r.id)?;
+    }
+    s.store().add_rule(install_number(), &target, &ids, now(), None)?;
+    Ok(())
+}
+
+pub fn set_bad_networks(s: &Arc<Shared>, on: bool) -> Result<()> {
+    if on {
+        update_bad_networks(s)?;
+        announce(s, None);
+    } else if let Some(r) = { s.store().find_rule(&BlockTarget::Address(BAD_NETWORKS.into()))? } {
+        broker(Action::RemoveRules(RemoveRules::These(r.filters)))?;
+        s.store().remove_rule(r.id)?;
+        announce(s, None);
+    }
+    Ok(())
+}
+
+/// The LinkDeck rule that refuses this name, if one does.
+pub fn who_blocks(s: &Shared, name: &str) -> Option<String> {
+    if !s.settings().websites {
+        return None;
+    }
+    match guard(Request::Check(normalize(name))) {
+        Ok(Answer::Blocked(by)) => by,
+        _ => None,
+    }
+}
+
+/// Adds the website behind each address, where the guard answered the lookup for it.
+pub fn with_sites(s: &Shared, mut list: Vec<Connection>) -> Vec<Connection> {
+    if !s.settings().websites {
+        return list;
+    }
+    let ip = |c: &Connection| c.remote.parse::<std::net::SocketAddr>().ok().map(|a| a.ip());
+    let mut wanted: Vec<IpAddr> = list.iter().filter_map(ip).collect();
+    wanted.sort_unstable();
+    wanted.dedup();
+    if let Ok(Answer::Sites(names)) = guard(Request::Sites(wanted)) {
+        let names: HashMap<IpAddr, String> = names.into_iter().collect();
+        for c in &mut list {
+            c.site = ip(c).and_then(|i| names.get(&i).cloned());
+        }
+    }
+    list
+}
+
+// ---- Traffic -----------------------------------------------------------------------------------
+/// A line to the guard that measures bytes per program from one question to the next.
+pub struct Meter(Pipe);
+
+impl Meter {
+    /// `None` without the guard.
+    pub fn open(s: &Shared) -> Option<Self> {
+        let mut p = s.settings().traffic.then(guard_pipe)?.ok()?;
+        ask(&mut p, Request::Rates).ok()?;
+        Some(Self(p))
+    }
+
+    /// Bytes per second for each program since the last call.
+    pub fn rates(&mut self) -> Option<Vec<(String, Bytes)>> {
+        let Answer::Rates { millis, programs, .. } = ask(&mut self.0, Request::Rates).ok()? else { return None };
+        let per_second = |b: u64| b.saturating_mul(1000) / millis.max(1);
+        Some(programs.into_iter().map(|(app, b)| (app, Bytes { sent: per_second(b.sent), received: per_second(b.received) })).collect())
+    }
+}
+
+/// Bytes per second for each program over `time`.
+pub fn rates(s: &Shared, time: Duration) -> Option<Vec<(String, Bytes)>> {
+    let mut m = Meter::open(s)?;
+    std::thread::sleep(time);
+    m.rates()
+}
+
+/// Checking a signature reads the whole file, so each program is checked once.
+static PUBLISHERS: LazyLock<Mutex<HashMap<String, Option<String>>>> = LazyLock::new(Mutex::default);
+
+/// The outer `None` means that nobody checked this program yet.
+pub fn known_publisher(app: &str) -> Option<Option<String>> {
+    PUBLISHERS.lock().unwrap().get(app).cloned()
+}
+
+pub fn publisher(app: &str) -> Option<String> {
+    known_publisher(app).unwrap_or_else(|| {
+        let p = app.contains('\\').then(|| ld_win::process::publisher(Path::new(app))).flatten();
+        PUBLISHERS.lock().unwrap().insert(app.into(), p.clone());
+        p
+    })
+}
+
+/// Checks these programs in the background, one after another.
+pub fn learn_publishers(apps: Vec<String>) {
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    if !apps.is_empty() && !BUSY.swap(true, Ordering::SeqCst) {
+        ld_win::system::spawn(move || {
+            apps.iter().for_each(|a| drop(publisher(a)));
+            BUSY.store(false, Ordering::SeqCst);
+        });
+    }
+}
+
+static FOLLOWING: AtomicBool = AtomicBool::new(false);
+
+/// One waiting thread while the guard is on: hour totals for the history, alerts, and list updates.
+pub fn follow_guard(s: &Arc<Shared>) {
+    announce(s, None);
+    let x = s.settings();
+    if !(x.traffic || x.bad_networks) || FOLLOWING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let s = s.clone();
+    let run = move || {
+        let mut last = None;
+        loop {
+            let x = s.settings();
+            if !(x.traffic || x.bad_networks) {
+                break;
+            }
+            match follow(&s) {
+                Ok(()) => last = None,
+                Err(e) => {
+                    // The same trouble is written down once, not every minute.
+                    if last.replace(e.code) != Some(e.code) {
+                        s.log(&format!("guard: {}", e.code.as_str()));
+                    }
+                    // Without the guard only the list of bad networks waits for an update, and that has time.
+                    std::thread::sleep(Duration::from_secs(if x.traffic || x.websites { 60 } else { 1800 }));
+                }
+            }
+        }
+        FOLLOWING.store(false, Ordering::SeqCst);
+    };
+    if std::thread::Builder::new().name("guard".into()).stack_size(256 * 1024).spawn(run).is_err() {
+        FOLLOWING.store(false, Ordering::SeqCst);
+    }
+}
+
+/// On the very first run every program is new. That is not worth a hundred notices.
+static LEARNING: AtomicBool = AtomicBool::new(true);
+
+/// Writes down what the guard counted, and tells about programs that are online for the first time.
+fn keep(s: &Shared, hour: i64, programs: &[(String, Bytes)], fresh: Vec<(String, IpAddr)>) -> Result<()> {
+    if !programs.is_empty() {
+        s.store().add_traffic(hour, programs)?;
+    }
+    for (app, to) in fresh {
+        if s.store().remember_app(&app, now())? && !LEARNING.load(Ordering::SeqCst) {
+            first_connection(s, app, to);
+        }
+    }
+    Ok(())
+}
+
+/// Brings the history up to this moment. The guard hands its totals over only once an hour by itself.
+pub fn collect(s: &Shared) {
+    if !s.settings().traffic {
+        return;
+    }
+    if let Ok(Answer::Rates { programs, fresh, .. }) = guard(Request::Next { seconds: 0 })
+        && let Err(e) = keep(s, now() / 3600, &programs, fresh)
+    {
+        s.log(&format!("traffic not written down: {}", e.code.as_str()));
+    }
+}
+
+fn follow(s: &Shared) -> Result<()> {
+    let mut p = guard_pipe()?;
+    LEARNING.store(!s.store().known_apps()?.iter().any(|a| !a.starts_with("lan:")), Ordering::SeqCst);
+    let mut alerted: HashMap<String, i64> = HashMap::new();
+    let mut lists_at = now();
+    loop {
+        let x = s.settings();
+        if !x.traffic && !x.bad_networks {
+            return Ok(());
+        }
+        let hour = now() / 3600;
+        let wait = 3600 - now().rem_euclid(3600);
+        p.timeout = Some(Duration::from_secs(wait as u64 + 30));
+        let Answer::Rates { programs, fresh, .. } = ask(&mut p, Request::Next { seconds: wait as u32 })? else { return Ok(()) };
+        keep(s, hour, &programs, fresh)?;
+        if now() / 3600 != hour {
+            LEARNING.store(false, Ordering::SeqCst);
+            unusual(s, &mut alerted)?;
+            if x.bad_networks && now() - lists_at > 86_400 {
+                lists_at = now();
+                if let Err(e) = update_bad_networks(s) {
+                    s.log(&format!("bad networks not updated: {}", e.code.as_str()));
+                }
+            }
+        }
+    }
+}
+
+fn alert(s: &Shared, a: Alert, app: &str, title: String, text: String) {
+    let mut list = s.alerts.lock().unwrap();
+    list.push(a);
+    let extra = list.len().saturating_sub(50);
+    list.drain(..extra);
+    s.tell(Subject::Traffic);
+    s.post(Msg::Notice { about: app.into(), title, text });
+}
+
+fn first_connection(s: &Shared, app: String, to: IpAddr) {
+    let (name, to) = (short_name(&app).to_string(), to.to_string());
+    match publisher(&app) {
+        Some(by) => {
+            let text = format!("Published by {by}. It contacted {to}. Open LinkDeck to block it.");
+            alert(s, Alert::FirstConnection { app: app.clone(), to, signed_by: Some(by) }, &app, format!("{name} went online for the first time"), text);
+        }
+        None => {
+            let text = format!("Nobody signed this program, so its maker is unknown. It contacted {to}.");
+            alert(s, Alert::Unsigned { app: app.clone(), to }, &app, format!("{name} went online without a signature"), text);
+        }
+    }
+}
+
+fn unusual(s: &Shared, alerted: &mut HashMap<String, i64>) -> Result<()> {
+    let day = now() / 86_400;
+    for (app, sent, usual) in { s.store().uploads(now())? } {
+        if unusual_upload(sent, usual) && alerted.insert(app.clone(), day) != Some(day) {
+            let title = format!("{} is sending far more than usual", short_name(&app));
+            let text = format!("{} today, against {} on a normal day.", ld_core::text::human_bytes(sent), ld_core::text::human_bytes(usual));
+            alert(s, Alert::UnusualUpload { app: app.clone(), sent, usual }, &app, title, text);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_spelling_for_each_target() {
+        let site = |t: &str| tidy(BlockTarget::Site(t.into()));
+        for t in ["Bad.Example", "https://bad.example/page?x=1", "bad.example.", " bad.example:443 "] {
+            assert_eq!(site(t).unwrap(), BlockTarget::Site("bad.example".into()), "{t}");
+        }
+        for t in ["", "com", "a b.example", "-"] {
+            assert!(site(t).is_err(), "{t}");
+        }
+        assert_eq!(tidy(BlockTarget::App("\"C:/Tools/x.exe\"".into())).unwrap(), BlockTarget::App("C:\\Tools\\x.exe".into()));
+        assert!(tidy(BlockTarget::App("x.exe".into())).is_err());
+        assert_eq!(tidy(BlockTarget::Address("2001:DB8::1".into())).unwrap(), BlockTarget::Address("2001:db8::1".into()));
+        assert_eq!(tidy(BlockTarget::Address("203.0.113.0/24".into())).unwrap(), BlockTarget::Address("203.0.113.0/24".into()));
+        assert!(tidy(BlockTarget::Address("203.0.113".into())).is_err());
+    }
+
+    #[test]
+    fn durations_read_naturally() {
+        for (s, t) in [(600, "10 minutes"), (3600, "1 hour"), (90, "90 seconds"), (172_800, "2 days")] {
+            assert_eq!(duration_text(s), t);
+        }
+    }
+}

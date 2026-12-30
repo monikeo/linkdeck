@@ -1,0 +1,84 @@
+# Decisions after the design
+
+Where the program differs from the design document, or fills a gap in it. One short record each: what, and why. New ones go at the end.
+
+## Approved by the owner
+
+1. **No Wi-Fi sample every minute.** Connects and drops are recorded when they happen (table `link_span`), and the signal is read only while a screen shows it. The design asked for a sample each minute, and also for no regular wake-ups. Both together are not possible.
+2. **Four more messages:** "this changed", "stop updates", "fix this exact fault" and "undo this action". Without them the window would have to ask again and again.
+3. **The flyout is a small Windows helper in `ld-win`.** The toolkit cannot hide a window, place it beside the clock, or report high contrast and text size.
+4. **`windows-reactor` stays,** with a cold start of about 680 ms instead of 500 ms. The delay is in the toolkit. Resting the pointer on the tray icon already prepares the window.
+5. **Every detail of a device, and more kinds of hardware.** Displays, wireless displays, mobile data, cameras, controllers, NFC, USB4, card readers and sign-in sensors are listed and can be looked into, but not changed. `Command::Details` reads them only when somebody opens them.
+
+## Security and services
+
+6. **The guard's failure command asks the broker.** Windows runs that command under the guard's own limited account, which may not change name servers. So it runs `ld-broker.exe ask-restore`.
+7. **The services install only from Program Files.** Anywhere else, another program could swap the files and gain system rights.
+8. **Saved values of the broker are in `HKLM\SOFTWARE\LinkDeck`,** which only administrators can change.
+9. **A fixed IPv4 address is set through `netsh`,** and name servers through `SetInterfaceDnsSettings`. New address settings go back by themselves after 20 seconds without an answer.
+10. **"Allow for 10 minutes" is for websites only.** For programs and addresses, "Pause all blocking" does that job.
+11. **When an encrypted name lookup fails, the guard answers "server failure"** and never falls back to an open lookup.
+12. **The list of known bad networks needs the guard,** because the guard downloads it.
+
+## Windows
+
+13. **`ld-ui` and `ld-cli` also use `ld-win`.** They need the pipe, the clock and the password prompt, and `unsafe` code is allowed only there.
+14. **SQLite comes from Windows while developing and is compiled in for releases** (feature `bundled`). Windows 10's own copy is too old.
+15. **The structure for real-time Wi-Fi quality is typed from Microsoft's documentation,** because the `windows` crate has no binding. The program checks the length that Windows returns before it reads a value.
+16. **A cable is noticed through address and connectivity notices only.** Windows also reports every small change of the Wi-Fi speed, and that caused 2,350 wake-ups a minute.
+17. **Changes of the default speaker are watched only while a window is open.**
+18. **A Bluetooth LE device counts as disconnected while the radio is off,** although Windows still calls it connected.
+19. **The deadline for connecting over Bluetooth or Wi-Fi is 14 seconds, not 10.** A slow device then still gets its turn before the message says that it failed.
+20. **"Eject" appears only for storage and for devices that do not say they may be pulled at any time.**
+21. **Program paths come from `NtQuerySystemInformation`,** so programs of other users have a name too.
+22. **Starting with Windows is a normal entry that Task Manager shows,** not a logon task. The window and `ld` start the agent again when it is missing.
+
+## Programs
+
+23. **The crate `ld-res`** writes the icon, version details and manifest itself. That avoids a resource compiler and one more dependency.
+24. **Search is in the flyout, and Devices has its own filter.** One box for both would mix commands with names.
+25. **In the flyout the search box comes first for the keyboard.** A key pressed while it opened could otherwise switch Wi-Fi off.
+26. **`ld undo NUMBER`** takes back one entry of the action list, and `ld journal actions` shows the numbers.
+27. **The window ends when the agent ends.** It does not start an agent that the user has just closed.
+28. **More tables:** `secret`, `known_app` and `net_profile`. Codes in reports are made with a keyed hash and a key that never leaves the PC.
+
+## The first picture
+
+29. **The flyout shows itself when the toolkit's compositor reports that its first frame is processed** (`RequestCommitAsync`). That happens 100 to 145 ms after the toolkit says that the frame is made, and in between the window would be black. `windows-reactor` does not offer the call, so `ld-win` makes it with the interface from the toolkit's metadata. Without an answer within 600 ms the window is shown as it is.
+
+## Display scaling and wide windows
+
+30. **`ld-win` sets the smallest window size, not the toolkit.** `windows-reactor` works the size out in pixels when the window opens. After a change from 200 to 100% scaling, the window could not be made as small as before, and it came back 973 high instead of 800.
+31. **The page sits in a border inside the scroll viewer.** Directly inside, the toolkit placed a page of limited width by the width of its content. In a window 1440 wide every screen started somewhere else, and two lists on Settings were cut off.
+
+## Staying up, and leaving nothing behind
+
+32. **COM is asked for once for the whole program** (`CoIncrementMTAUsage`), not by each thread. Windows unloads its libraries when the last thread that asked ends, and the `windows` crate then still points into them. That crashed the guard's tests in 2 of 6 runs. The agent crashed once with the same error code, most likely for the same reason. `crates/ld-win/tests/threads.rs` repeats the situation in a process of its own.
+33. **The uninstaller also deletes the guard's folder** in the profile of the account it runs under. It holds downloaded lists and a copy of the settings. The person's own history and settings stay, unless `-DeleteData` is given.
+
+34. **The uninstaller ends the traffic recording itself.** Windows keeps such a recording running when the program behind it crashes. After a guard that had crashed three times, it was the one thing an uninstall left behind on the test PC.
+35. **Every block rule knows which installation made it** (`origin` in the table, a number under `HKLM\SOFTWARE\LinkDeck`). An uninstall removes the rules from Windows, but the person's list stays with their data. Without the number, the next installation would show blocks that do not exist. Now it drops those rules from the list and says so once. Websites stay, because the guard gets them from the list.
+
+## Counting traffic
+
+36. **The numbers are fetched when somebody looks.** Windows hands them over in bursts about once a second, so a steady 650 kB/s was shown as anything from 350 to 1,090. The guard now asks for them right before it answers. The history does the same: it was up to an hour old before. A fixed wait was not enough, because the newest 70 to 170 kB were still missing. So the guard puts a mark into the recording, a message to itself that never leaves the PC, and answers when the mark comes out again. That took 25 to 105 ms in 80 tries, and not one byte was missing.
+37. **Traffic from the PC to its own address does not count.** It never reaches the network. Before, 10 MB inside the PC appeared as 10 MB sent and 10 MB received.
+38. **The guard also starts with Windows when it only counts traffic.** The design lets it run whenever one of its two halves is on. It used to do so only for website blocking.
+
+## Blocking websites
+
+39. **The broker empties the name cache of Windows.** Without administrator rights, Windows reports success and keeps every entry. A site that was just visited then stayed open after it was blocked, for as long as Windows remembered its address. This is part of the broker's existing "adapter" action, so the broker still accepts ten actions. It needs no question, because it can do no harm. A portable copy has no broker, so there the repair step "Clear the name cache" says that it needs the installed version.
+40. **A listed site that is let through is remembered for ten seconds only.** During a pause, behind a VPN or on a sign-in page, the guard shortens the life of the answer. Otherwise the site would stay open long after the pause. Browsers have a small memory of their own, which LinkDeck cannot empty.
+41. **LinkDeck's questions stay open for two minutes,** as long as Windows' own administrator prompt. They do not take the focus, and 60 seconds passed unnoticed several times during the tests.
+
+## Opening the flyout
+
+42. **The flyout leaves room for a taskbar that hides itself.** Windows counts that place as free, but the taskbar slides in just when somebody clicks the icon beside the clock. It covered the lowest 36 units of the flyout.
+43. **Opening LinkDeck a second time brings it to the front.** Windows gives only the program that was just started the right to come forward, so the second start passes that right on. If the flyout is open behind another window, asking for it again shows it. Before, that closed it.
+
+## Not built yet
+
+- Automation rules, showing a saved Wi-Fi password after Windows Hello, sound routing per app, and the active Bluetooth codec. The design plans them for later or as experiments.
+- Safe mode after three crashes.
+- The MSIX package, the signed release and the Store version. They need a certificate and accounts.
+- `cargo-fuzz` needs a toolchain that was not available. Instead, a test sends 300,000 random and damaged messages through the decoder.

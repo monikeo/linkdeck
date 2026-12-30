@@ -1,0 +1,27 @@
+[package]
+name = "ld-guard"
+description = "LinkDeck's guard: traffic per program and website blocking, with limited rights. Off until chosen."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "ld_guard"
+
+[[bin]]
+name = "ld-guard"
+path = "src/main.rs"
+
+[dependencies]
+ld-core.workspace = true
+ld-ipc.workspace = true
+ld-win.workspace = true
+toml.workspace = true
+
+[build-dependencies]
+ld-res.workspace = true
+
+[lints]
+workspace = true

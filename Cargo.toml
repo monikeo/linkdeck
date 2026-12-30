@@ -1,0 +1,45 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "GPL-3.0-only"
+publish = false
+
+[workspace.dependencies]
+ld-core = { path = "crates/ld-core" }
+ld-ipc = { path = "crates/ld-ipc" }
+ld-win = { path = "crates/ld-win" }
+ld-res = { path = "crates/ld-res" }
+ld-store = { path = "crates/ld-store" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+postcard = { version = "1", default-features = false, features = ["use-std"] }
+toml = "1"
+rusqlite = { version = "0.44", default-features = false }
+windows = "=0.101.0"
+windows-core = "=0.101.0"
+windows-reactor = "=0.101.0"
+
+[workspace.lints.rust]
+unsafe_code = "deny" # only ld-win opts out
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

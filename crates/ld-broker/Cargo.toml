@@ -1,0 +1,19 @@
+[package]
+name = "ld-broker"
+description = "LinkDeck's helper service: ten fixed administrator actions, then it exits."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ld-core.workspace = true
+ld-ipc.workspace = true
+ld-win.workspace = true
+
+[build-dependencies]
+ld-res.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,117 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! The broker. Windows starts it when the agent needs an administrator action. It checks who is calling,
+//! checks every value again, asks the person when the action is risky, does it, and exits when idle.
+
+mod work;
+
+use ld_core::{Code, LdError, Result};
+use ld_ipc::broker::{ANSWER_TIME, Action, AdapterChange, Request, Response};
+use ld_ipc::{recv, send};
+use ld_win::pipe::{self, Access, Listener, Pipe};
+use ld_win::{registry, service, system};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::Receiver;
+use std::time::{Duration, Instant};
+use work::Held;
+
+const IDLE: Duration = Duration::from_secs(60);
+const MAX_CALLERS: usize = 4;
+
+fn main() {
+    let result = match std::env::args().nth(1).as_deref() {
+        None => service::run(service::BROKER, serve),
+        Some("install") => install(),
+        Some("uninstall") => work::uninstall(),
+        Some("ask-restore") => ask_restore(),
+        Some(_) => Err(LdError::new(Code::BadRequest, "Use install or uninstall. LinkDeck starts this program itself when it needs it.")),
+    };
+    if let Err(e) = result {
+        eprintln!("{}", e.message);
+        std::process::exit(e.code.exit_code());
+    }
+}
+
+fn install() -> Result<()> {
+    if !system::is_admin() {
+        return Err(LdError::new(Code::NeedsAdmin, "Installing the services needs an administrator."));
+    }
+    let own = std::env::current_exe().map_err(|e| LdError::new(Code::Windows, format!("This program could not find its own folder ({e}).")))?;
+    let folder = own.parent().ok_or_else(|| LdError::new(Code::Windows, "This program has no folder."))?;
+    service::install(folder)?;
+    registry::number_install()?;
+    println!("LinkDeck's services are installed. The guard stays off until you turn it on.");
+    Ok(())
+}
+
+/// Windows runs this after the guard failed three times. It has only the guard's limited rights,
+/// so it asks the broker, which may change name servers, to put the old ones back.
+fn ask_restore() -> Result<()> {
+    service::start(service::BROKER)?;
+    let lost = |_| LdError::new(Code::Windows, "The helper service did not answer.");
+    let mut p = pipe::connect(pipe::BROKER, Duration::from_secs(10)).map_err(lost)?;
+    if !p.owned_by_service() {
+        return Err(LdError::new(Code::Blocked, "Another program pretends to be the helper service."));
+    }
+    p.timeout = Some(Duration::from_secs(30));
+    send(&mut p, &Request::new(Action::Adapter(AdapterChange::RestoreNames))).map_err(lost)?;
+    recv::<Response>(&mut p).map_err(lost)?.map(|_| ())
+}
+
+fn serve(stop: Receiver<()>) -> u32 {
+    let Ok(mut listener) = Listener::bind(pipe::BROKER, Access::LocalUsers) else { return 1 };
+    let held = Arc::new(Held::default());
+    // An address test that a power cut interrupted ends now.
+    held.end_test();
+    let callers = Arc::new(AtomicUsize::new(0));
+    let mut last = Instant::now();
+    loop {
+        if stop.try_recv().is_ok() {
+            break;
+        }
+        match listener.accept(Some(Duration::from_millis(500))) {
+            Ok(Some(p)) if callers.load(Ordering::SeqCst) < MAX_CALLERS => {
+                callers.fetch_add(1, Ordering::SeqCst);
+                let (held, callers) = (held.clone(), callers.clone());
+                std::thread::spawn(move || {
+                    call(p, &held);
+                    callers.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+            Ok(_) => {}
+            Err(_) => return 1,
+        }
+        held.tick();
+        if callers.load(Ordering::SeqCst) > 0 || held.waiting() {
+            last = Instant::now();
+        } else if last.elapsed() > IDLE {
+            break;
+        }
+    }
+    held.end_test();
+    0
+}
+
+fn call(mut p: Pipe, held: &Held) {
+    p.timeout = Some(Duration::from_secs(10));
+    let Ok(request) = recv::<Request>(&mut p) else { return };
+    let response = allowed(&p, &request).and_then(|()| work::act(request.action, held));
+    let _ = send(&mut p, &response);
+    // Lets the answer arrive before the pipe closes.
+    let _ = std::io::Read::read(&mut p, &mut [0; 1]);
+}
+
+/// Who is calling, whether the values make sense, and whether the person agrees.
+fn allowed(p: &Pipe, request: &Request) -> Result<()> {
+    let peer = p.peer()?;
+    let safe = matches!(request.action, Action::Adapter(AdapterChange::RestoreNames));
+    let names: &[&str] = if safe { &["ld-agent.exe", "ld-broker.exe", "ld-guard.exe"] } else { &["ld-agent.exe"] };
+    if !peer.is_ours(names) || !peer.same_publisher() {
+        return Err(LdError::new(Code::Blocked, "Only LinkDeck itself may use its helper service."));
+    }
+    request.check()?;
+    match request.question() {
+        Some(q) => system::ask_user(peer.session, "LinkDeck", &q, ANSWER_TIME),
+        None => Ok(()),
+    }
+}

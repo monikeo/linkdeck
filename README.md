@@ -1,0 +1,112 @@
+# LinkDeck
+
+Wi-Fi, Bluetooth, USB, Ethernet, sound, traffic and blocking in one place on Windows. LinkDeck shows what is really connected, says in one sentence why something fails, and fixes what an app can fix.
+
+![The Devices screen](docs/screenshots/devices-details-dark.png)
+
+> **Early version.** It has been tested on one Windows 11 PC, and the release files are not signed yet. See [what is not tested](#what-is-not-tested-yet).
+
+## What it does
+
+- **One list of everything connected**, with every detail Windows knows about each device: standard, signal, speed, security, addresses, battery, driver, port, hardware ID.
+- **Wi-Fi:** connect, join, order of networks, access points and channels, and a low-latency mode that stops background scans while you play or call.
+- **Bluetooth:** pair, connect, battery, who may connect by itself, and good sound during calls.
+- **USB:** safe eject that names the program in the way, and a warning when a fast device sits in a slow port.
+- **Ethernet:** addresses, a warning for slow links, and settings per network that go back by themselves if they cut the connection.
+- **Traffic:** what each program sends and receives now and in the last 30 days, with a warning for unsigned newcomers.
+- **Blocking:** programs, addresses, websites, and public lists of scam and malware sites.
+- **Health:** faults with their cause and a Fix button, a journal of driver changes, and undo.
+- **Displays, mobile data, cameras, NFC, USB4 and card readers** are listed with their details.
+
+Everything works from the window, from the flyout beside the clock (Win + Shift + K), and from the command line:
+
+```powershell
+ld status
+```
+
+```powershell
+ld info wifi
+```
+
+`ld help` lists all commands. Add `--json` for scripts.
+
+## Install
+
+You need Windows 10 21H2 or later, or Windows 11, and the [Windows App Runtime](https://learn.microsoft.com/windows/apps/windows-app-sdk/downloads) 2.x.
+
+1. Download the ZIP file for your PC from [Releases](https://github.com/monikeo/linkdeck/releases): `x64` for most PCs, `arm64` for a PC with an ARM processor. Unpack it.
+2. Open a terminal with administrator rights in the unpacked folder, and run:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File install.ps1
+```
+
+A portable copy needs no administrator and changes nothing else. Blocking, traffic per program and repairs that need the two services do not work in it.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File install.ps1 -Portable C:\Tools\LinkDeck
+```
+
+The files are not signed yet, so Windows may warn about them. `SHA256SUMS.txt` in each release holds their checksums, and `gh attestation verify FILE --repo monikeo/linkdeck` shows that GitHub built a file from this source. You can also [build LinkDeck yourself](docs/building.md). The script is then `scripts\install.ps1`.
+
+To remove LinkDeck, use "Installed apps" in Windows. Your name servers, addresses and firewall rules are then as before.
+
+The command is called `ld`. If you also have a compiler that brings a linker with that name, the one that comes first in your PATH runs.
+
+## What it cannot fix
+
+- **Bugs in a driver or in a headset.** LinkDeck finds the cause, avoids it where it can, and otherwise says so. It can go back only to a driver that is still on the PC.
+- **Music and microphone together on classic Bluetooth.** The connection has no room for both in good quality. Use another microphone, or an LE Audio headset.
+- **Connecting keyboards, mice and controllers from the PC.** They start the connection themselves, so LinkDeck asks you to wake them.
+- **Full-screen casting from an app.** Windows has no supported way, so LinkDeck opens the cast panel.
+- **The network list without location access.** Windows 11 24H2 and later refuses it. LinkDeck then shows saved networks and the current connection.
+- **Lookups that go around it.** A VPN, or a program with its own encrypted lookups, does not see website blocking.
+- **Asking before a program's first connection, or slowing down downloads.** Both need a kernel driver.
+
+## Speed
+
+Measured on 30 December 2026 with the release build, 50 made-up devices, and a laptop with a Core i7-12700H, a 60 Hz display and Windows 11. "Calm" means that other programs kept the processor about 20% busy, and "busy" means 60 to 95%. On the busy PC, LinkDeck ran with raised priority for the window figures.
+
+| | Goal | Measured |
+|---|---|---|
+| Flyout opens | 80 ms | Calm: 34 ms in the middle, 35 ms at worst, 20 times. Busy: 50 and 71 ms, 20 times |
+| Flyout opens for the first time | 500 ms | Calm: 450 ms in the middle, **721 ms** at worst, 12 times. Busy: **683** and **732 ms**, 9 times |
+| Memory in use, flyout | 60 MB | 8 to 10 MB, 18 MB after scrolling and searching, 5 to 8 MB while hidden |
+| Memory in use, large window | 60 MB | 32 to 47 MB |
+| Work of a hidden window | none | 0 ms in 8 seconds |
+| Answer time while scrolling, 20 changes a second | 16.7 ms | Calm: 1.5 ms for 99 of 100, 0 of 390 later than one frame. Busy: 8.5 ms, 1 of 383 |
+| Background program, memory | 10 MB | 4.6 MB |
+| Background program, processor while idle | 0.02% | under 0.001%, with 58 to 102 wake-ups a minute |
+| Guard, while it counts traffic and answers lookups | none | 5.3 to 5.5 MB of memory, 31 to 47 ms of processor time in 10 seconds |
+
+Windows also sets aside more memory than is in use: 80 MB for the flyout and 108 MB for the large window. The first start meets its goal on a calm PC and misses it on a busy one, because most of that time goes into loading the toolkit. LinkDeck gets the flyout ready as soon as the pointer reaches its icon beside the clock, so a click often finds it ready. After signing in, the first press of Win + Shift + K has to wait.
+
+`tools\measure-window.ps1` and `tools\measure-idle.ps1` repeat these measurements.
+
+## Windows settings it was tested with
+
+Display scaling at 100, 150 and 200%, text size at 200%, a contrast theme, and animations on and off. Scaling, text size, contrast and animations were each changed while a window was open, and it followed at once.
+
+## What is not tested yet
+
+- Windows 10, ARM64 PCs, and more than one model of Wi-Fi and Bluetooth radio
+- An Ethernet cable, a mobile data modem, NFC, a USB4 device and a wireless display: the test PC has none of them
+- The release files in daily use. GitHub builds them with Microsoft's compiler tools, and the tests described here used a build made with the GNU ones
+- The public block lists on a PC with the two services installed, because they have to be downloaded first
+- The two services in daily use. Installing, updating, counting traffic per program, blocking programs, addresses and websites, crashes of the guard, and uninstalling were tried on the test PC, for a few minutes each time
+- The Mica background, because the test PC has transparency effects turned off
+- Seven days without a restart
+
+If you try one of these, the [hardware form](.github/ISSUE_TEMPLATE/hardware.yml) is the place to say how it went.
+
+## The project
+
+- [How to build and change it](CONTRIBUTING.md)
+- [The look of the window](docs/design-guide.md) and [all screens](docs/screenshots)
+- [Decisions, and what is not built yet](docs/decisions.md)
+- [Report a security hole](SECURITY.md)
+- [Code signing, privacy and the name](docs/policies.md)
+
+## License
+
+[GPL-3.0-only](LICENSE), with an [additional permission](LICENSE-EXCEPTION.md) for the Windows App SDK runtime. The block lists come from [HaGeZi](https://github.com/hagezi/dns-blocklists) (GPL-3.0) and the [Spamhaus DROP list](https://www.spamhaus.org/blocklists/do-not-route-or-peer/), and are downloaded only when you switch them on.

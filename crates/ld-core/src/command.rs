@@ -4,6 +4,7 @@
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, Ipv4Addr};
 
+use crate::blocklist::{Refused, Topic};
 use crate::bluetooth::QualityChoice;
 use crate::ethernet::{AddressSettings, WhenCabled};
 use crate::model::{Device, DeviceId, Hotspot, Policy, RadioKind, State};
@@ -104,6 +105,9 @@ pub enum Command {
     Block { target: BlockTarget, seconds: Option<u64> },
     /// For a website on a public list, this adds an exception. `seconds` limits it.
     Unblock { target: BlockTarget, seconds: Option<u64> },
+    /// Takes the person's own rule back and never adds an exception. With `only_due`, only a rule whose time
+    /// is up.
+    BlockEnd { target: BlockTarget, only_due: bool },
     BlockList,
     BlockPause { seconds: u64 },
     BlockResume,
@@ -135,7 +139,9 @@ impl Command {
             Self::RadioSet { .. } => "radio",
             Self::AdapterAddress { .. } | Self::AdapterConfirm | Self::AdapterRestore | Self::AdapterProfile { .. } => "adapter",
             Self::DeviceRestart { .. } | Self::DriverRollBack { .. } | Self::Fix { .. } | Self::FixFault { .. } => "repair",
-            Self::Block { .. } | Self::Unblock { .. } | Self::BlockPause { .. } | Self::BlockResume | Self::BlockClear | Self::GuardSet { .. } | Self::BlockUpdateLists => "block",
+            Self::Block { .. } | Self::Unblock { .. } | Self::BlockEnd { .. } | Self::BlockPause { .. } | Self::BlockResume | Self::BlockClear | Self::GuardSet { .. } | Self::BlockUpdateLists => "block",
+            // Settings of the services wait for their turn too, so one never undoes the other.
+            Self::SettingsSet { key, .. } if matches!(key.as_str(), "traffic" | "websites" | "http_pages" | "bad_networks" | "allow_sites") => "block",
             _ => "",
         }
     }
@@ -148,6 +154,11 @@ impl Command {
             Self::BtScan { seconds } => u64::from(*seconds) + 5,
             Self::Fix { .. } | Self::FixFault { .. } | Self::BlockUpdateLists | Self::Report => 120,
             Self::NetRoute { .. } | Self::NetDevices => 60,
+            // Two of these switch the guard, so the broker's own prompt may wait for a person. The third may
+            // wait for a list from the internet.
+            Self::SettingsSet { key, .. } if matches!(key.as_str(), "traffic" | "websites" | "bad_networks") => 150,
+            // Some settings need the helper service, which has to start first.
+            Self::SettingsSet { .. } => 30,
             Self::NetPing { count, .. } => u64::from(*count) * 2 + 5,
             // The broker's own prompt waits for a person.
             Self::AdapterAddress { .. } | Self::AdapterProfile { .. } | Self::AskLocation | Self::DeviceRestart { .. } | Self::DriverRollBack { .. } | Self::Block { .. } | Self::Unblock { .. } | Self::BlockClear | Self::GuardSet { .. } => 150,
@@ -280,6 +291,10 @@ pub struct GuardStatus {
     pub traffic: bool,
     pub websites: bool,
     pub names_loaded: u64,
+    /// The public lists in use, and how many names each one has.
+    pub lists: Vec<(Topic, u64)>,
+    /// A list that is switched on could not be fetched yet. The guard tries again by itself.
+    pub lists_late: bool,
     pub paused_until: Option<i64>,
     /// Why website blocking steps aside right now, such as a VPN.
     pub aside: Option<String>,
@@ -312,7 +327,8 @@ pub enum Reply {
     Route(Vec<Hop>),
     Lookup { name: String, addresses: Vec<IpAddr>, blocked_by: Option<String>, micros: u32 },
     Neighbours(Vec<Neighbour>),
-    Blocks { rules: Vec<Rule>, guard: GuardStatus },
+    /// `recent` holds what the public lists refused lately, the newest first. Adult sites are never in it.
+    Blocks { rules: Vec<Rule>, guard: GuardStatus, recent: Vec<Refused> },
     Drivers(Vec<DriverRow>),
     Actions(Vec<ActionRow>),
     Text(String),

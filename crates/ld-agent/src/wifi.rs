@@ -21,11 +21,9 @@ fn id_of(i: &Interface) -> DeviceId {
 }
 
 pub fn read(s: &Shared) -> Vec<Device> {
-    let Some(w) = &s.wlan else { return vec![] };
-    let low = s.latency.lock().unwrap().is_some();
-    w.interfaces()
-        .unwrap_or_default()
-        .into_iter()
+    let Some((w, all)) = s.wlan() else { return vec![] };
+    let (low, caps) = (s.latency.lock().unwrap().is_some(), s.caps());
+    all.into_iter()
         .map(|i| {
             let mut d = Device::new(id_of(&i).0, DeviceKind::Wifi, "Wi-Fi");
             d.evidence = Evidence::Verified;
@@ -34,7 +32,7 @@ pub fn read(s: &Shared) -> Vec<Device> {
             }
             let current = w.current(&i.guid).ok().flatten();
             let name = current.as_ref().map(|c| c.ssid.clone()).or_else(net::wifi_name).unwrap_or_else(|| "Wi-Fi".into());
-            let quality = match quality_source(s.caps, current.is_some()) {
+            let quality = match quality_source(caps, current.is_some()) {
                 QualitySource::Realtime => w.realtime(&i.guid).ok(),
                 _ => None,
             }
@@ -213,7 +211,12 @@ pub fn join(s: &Shared, name: &str, password: &Secret, auth: Auth) -> Result<Rep
 
 pub fn disconnect(s: &Shared) -> Result<Reply> {
     let (w, i) = s.wifi()?;
+    let events = s.listen();
     w.disconnect(&i.guid)?;
+    if i.connected {
+        // Windows answers before it is done, and whoever connects next must not find the old connection.
+        let _ = wait(&events, Duration::from_secs(3), |e| matches!(e, WlanEvent::Disconnected { .. }).then_some(()));
+    }
     Ok(Reply::Done("Wi-Fi is disconnected. Windows does not reconnect until you choose a network.".into()))
 }
 
@@ -244,7 +247,7 @@ pub fn engage_low_latency(s: &Arc<Shared>) -> Result<()> {
     let mut slot = s.latency.lock().unwrap();
     // The old guard switches the mode off when it goes, so it has to go before the new one starts.
     slot.take();
-    *slot = Some(LatencyGuard::engage(w.clone(), i.guid)?);
+    *slot = Some(LatencyGuard::engage(w, i.guid)?);
     Ok(())
 }
 

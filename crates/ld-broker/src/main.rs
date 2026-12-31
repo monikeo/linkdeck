@@ -5,7 +5,7 @@
 mod work;
 
 use ld_core::{Code, LdError, Result};
-use ld_ipc::broker::{ANSWER_TIME, Action, AdapterChange, Request, Response};
+use ld_ipc::broker::{ANSWER_TIME, Action, AdapterChange, Answer, RemoveRules, Request, Response};
 use ld_ipc::{recv, send};
 use ld_win::pipe::{self, Access, Listener, Pipe};
 use ld_win::{netcfg, registry, service, system};
@@ -65,7 +65,7 @@ fn serve(stop: Receiver<()>) -> u32 {
     // An address test that a power cut interrupted ends now.
     held.end_test();
     let callers = Arc::new(AtomicUsize::new(0));
-    let mut last = Instant::now();
+    let (mut last, mut exit) = (Instant::now(), 0);
     loop {
         if stop.try_recv().is_ok() {
             break;
@@ -80,7 +80,10 @@ fn serve(stop: Receiver<()>) -> u32 {
                 });
             }
             Ok(_) => {}
-            Err(_) => return 1,
+            Err(_) => {
+                exit = 1;
+                break;
+            }
         }
         held.tick();
         if callers.load(Ordering::SeqCst) > 0 || held.waiting() {
@@ -90,14 +93,20 @@ fn serve(stop: Receiver<()>) -> u32 {
         }
     }
     held.end_test();
-    0
+    exit
 }
 
 fn call(mut p: Pipe, held: &Held) {
     p.timeout = Some(Duration::from_secs(10));
     let Ok(request) = recv::<Request>(&mut p) else { return };
     let response = allowed(&p, &request).and_then(|()| work::act(request.action, held));
-    let _ = send(&mut p, &response);
+    if send(&mut p, &response).is_err() {
+        // Nobody knows the numbers of the new filters, so nobody could ever remove them.
+        if let Ok(Answer::Rules(ids)) = response {
+            let _ = work::act(Action::RemoveRules(RemoveRules::These(ids)), held);
+        }
+        return;
+    }
     // Lets the answer arrive before the pipe closes.
     let _ = std::io::Read::read(&mut p, &mut [0; 1]);
 }

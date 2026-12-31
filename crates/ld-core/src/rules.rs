@@ -180,7 +180,7 @@ pub fn diagnose(f: &Facts) -> Vec<Finding> {
     };
 
     if let Some((what, rule)) = &f.own_block {
-        add(R::OurOwnBlock, None, "LinkDeck is blocking this", format!("{what} is stopped by your own LinkDeck rule: {rule}."), &[S::AllowOwnRule]);
+        add(R::OurOwnBlock, None, "LinkDeck is blocking this", format!("{what} is on {rule}, and LinkDeck refuses it."), &[S::AllowOwnRule]);
     }
     if f.wifi_expected && (f.wifi_adapter == Some(false) || f.wlan_service_running == Some(false)) {
         let cause = if f.wlan_service_running == Some(false) {

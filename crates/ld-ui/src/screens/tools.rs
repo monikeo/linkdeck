@@ -71,7 +71,7 @@ fn result(d: &Desk, key: &str, r: &Reply) -> Option<View> {
             let rows = hops.iter().map(|h| fact(d, &format!("Step {}", h.number), &format!("{}{}", h.address.map_or("No answer".into(), |a| a.to_string()), h.micros.map(|m| format!(", {}", ms(m))).unwrap_or_default())));
             section("Route", card(vec![padded(rows.collect())]))
         }
-        Reply::Lookup { name, blocked_by: Some(rule), .. } => section("Look up", card(vec![row(d, WARNING, name, &format!("LinkDeck blocks this name: {rule}. You can allow it under Traffic, Blocked."), vec![])])),
+        Reply::Lookup { name, blocked_by: Some(rule), .. } => section("Look up", card(vec![row(d, WARNING, name, &format!("LinkDeck blocks this name, because it is on {rule}. You can allow it under Traffic, Blocked."), vec![])])),
         Reply::Lookup { name, addresses, micros, .. } => {
             let list: Vec<String> = addresses.iter().map(ToString::to_string).collect();
             section("Look up", card(vec![padded(vec![fact(d, "Name", name), fact(d, "Addresses", &list.join("\n")), fact(d, "Took", &ms(*micros))])]))

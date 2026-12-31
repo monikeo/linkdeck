@@ -1,14 +1,14 @@
 -- SPDX-License-Identifier: GPL-3.0-only
--- Version 1. The six tables of the design, then three small ones of our own.
+-- Version 2. The six tables of the design, then three small ones of our own.
 CREATE TABLE device (
   id INTEGER PRIMARY KEY, stable_id TEXT NOT NULL UNIQUE, kind INTEGER NOT NULL, name TEXT NOT NULL,
   policy INTEGER NOT NULL DEFAULT 0, last_seen INTEGER NOT NULL
 ) STRICT;
 CREATE TABLE driver_change (
   id INTEGER PRIMARY KEY, device INTEGER NOT NULL REFERENCES device(id) ON DELETE CASCADE,
-  version TEXT NOT NULL, inf TEXT NOT NULL, os_build TEXT NOT NULL, seen_at INTEGER NOT NULL,
-  UNIQUE (device, version, os_build)
+  version TEXT NOT NULL, inf TEXT NOT NULL, os_build TEXT NOT NULL, seen_at INTEGER NOT NULL
 ) STRICT;
+CREATE INDEX driver_change_time ON driver_change (device, seen_at);
 -- One row per connection, written when it starts, changes or ends. `dropped` means that nobody ended it.
 CREATE TABLE link_span (
   id INTEGER PRIMARY KEY, device INTEGER NOT NULL REFERENCES device(id) ON DELETE CASCADE,
@@ -26,8 +26,9 @@ CREATE TABLE traffic_hour (
   received INTEGER NOT NULL, PRIMARY KEY (app, hour, adapter)
 ) STRICT, WITHOUT ROWID;
 -- `origin` is the install that put the rule into Windows. An uninstall removes it there, but not here.
+-- `filters` has the numbers of the rule's filters in Windows, with a space between them.
 CREATE TABLE block_rule (
-  id INTEGER PRIMARY KEY, kind INTEGER NOT NULL, target TEXT NOT NULL, filter_v4 INTEGER, filter_v6 INTEGER,
+  id INTEGER PRIMARY KEY, kind INTEGER NOT NULL, target TEXT NOT NULL, filters TEXT NOT NULL DEFAULT '',
   origin INTEGER NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER, UNIQUE (kind, target)
 ) STRICT;
 

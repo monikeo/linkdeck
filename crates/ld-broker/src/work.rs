@@ -17,8 +17,6 @@ use std::time::{Duration, Instant};
 const TEST_TIME: Duration = Duration::from_secs(20);
 /// Registry value with the adapter under test and its old settings.
 const TEST: &str = "test";
-/// Registry value with every adapter whose lookups go to the guard.
-const ADAPTERS: &str = "adapters";
 
 /// What the broker keeps alive between calls.
 #[derive(Default)]
@@ -85,6 +83,7 @@ pub fn act(action: Action, held: &Held) -> Result<Answer> {
                 Rule::Address(ip) => e.block_address(ip),
                 Rule::Range(r) => e.block_ranges("LinkDeck: block range", &[r]),
                 Rule::BadNetworks(list) => e.block_ranges("LinkDeck: known bad networks", &list),
+                Rule::Http(browsers) => e.block_http(&browsers),
             }
             .map(Answer::Rules)
         }
@@ -183,13 +182,15 @@ fn send_names_to_guard(a: &Adapter) -> Result<()> {
     match netcfg::saved_name_servers(&a.guid) {
         None => {
             // Saved first and changed second: whatever happens in between, the old servers are known.
-            registry::write(&format!("dns.{}", a.guid), &join(&netcfg::current(a).name_servers, None))?;
+            registry::write(&format!("dns.{}", a.guid), &join(&newest(&[], &netcfg::current(a).name_servers), None))?;
             let mut all = listed();
-            all.push(a.guid.clone());
-            registry::write(ADAPTERS, &all.join(","))?;
+            if !all.iter().any(|x| x.eq_ignore_ascii_case(&a.guid)) {
+                all.push(a.guid.clone());
+            }
+            registry::write(netcfg::SENT_HERE, &all.join(","))?;
         }
         Some(saved) => {
-            let chosen: Vec<IpAddr> = [false, true].iter().flat_map(|v6| netcfg::name_servers(&a.guid, *v6).unwrap_or_default().split([',', ' ']).filter_map(|s| s.parse().ok()).collect::<Vec<_>>()).collect();
+            let chosen: Vec<IpAddr> = [false, true].iter().flat_map(|v6| netcfg::addresses(&netcfg::name_servers(&a.guid, *v6).unwrap_or_default())).collect();
             registry::write(&format!("dns.{}", a.guid), &join(&newest(&saved, &chosen), None))?;
         }
     }
@@ -201,21 +202,37 @@ fn send_names_to_guard(a: &Adapter) -> Result<()> {
 /// The servers to go back to one day. One that was chosen since the last time replaces the saved ones of its
 /// kind, so it is not lost.
 fn newest(saved: &[IpAddr], chosen: &[IpAddr]) -> Vec<IpAddr> {
-    let of = |list: &[IpAddr], v6: bool| list.iter().copied().filter(|s| s.is_ipv6() == v6 && !s.is_loopback()).collect::<Vec<_>>();
+    let of = |list: &[IpAddr], v6: bool| list.iter().copied().filter(|s| s.is_ipv6() == v6 && !netcfg::is_guard(s)).collect::<Vec<_>>();
     [false, true].into_iter().flat_map(|v6| Some(of(chosen, v6)).filter(|c| !c.is_empty()).unwrap_or_else(|| of(saved, v6))).collect()
 }
 
 fn listed() -> Vec<String> {
-    registry::read(ADAPTERS).unwrap_or_default().split(',').filter(|s| !s.is_empty()).map(String::from).collect()
+    registry::read(netcfg::SENT_HERE).unwrap_or_default().split(',').filter(|s| !s.is_empty()).map(String::from).collect()
+}
+
+/// What an adapter gets when its lookups leave the guard. `None` leaves it alone: somebody chose another server
+/// in the meantime, and the old one must not come back over it.
+fn old_servers(now: &[IpAddr], saved: &[IpAddr], v6: bool) -> Option<String> {
+    let ours = now.is_empty() || now.iter().any(netcfg::is_guard);
+    ours.then(|| join(&newest(saved, now), Some(v6)))
+}
+
+fn give_back(id: &str) -> Result<()> {
+    let saved = netcfg::saved_name_servers(id).unwrap_or_default();
+    for v6 in [false, true] {
+        let now = netcfg::addresses(&netcfg::name_servers(id, v6)?);
+        if let Some(old) = old_servers(&now, &saved, v6) {
+            netcfg::set_name_servers(id, v6, &old)?;
+        }
+    }
+    Ok(())
 }
 
 /// Gives every adapter its own name servers back. One that fails does not keep the others waiting.
 pub fn restore_names() -> Result<()> {
     let (mut first_error, mut left) = (None, vec![]);
     for id in listed() {
-        let old = netcfg::saved_name_servers(&id).unwrap_or_default();
-        let r = netcfg::set_name_servers(&id, false, &join(&old, Some(false))).and_then(|()| netcfg::set_name_servers(&id, true, &join(&old, Some(true))));
-        match r {
+        match give_back(&id) {
             Ok(()) => registry::delete(&format!("dns.{id}"))?,
             Err(e) if adapter_by_id(&id).is_ok() => {
                 first_error.get_or_insert(e);
@@ -225,7 +242,7 @@ pub fn restore_names() -> Result<()> {
             Err(_) => registry::delete(&format!("dns.{id}"))?,
         }
     }
-    if left.is_empty() { registry::delete(ADAPTERS)? } else { registry::write(ADAPTERS, &left.join(","))? }
+    if left.is_empty() { registry::delete(netcfg::SENT_HERE)? } else { registry::write(netcfg::SENT_HERE, &left.join(","))? }
     // A guard that still runs goes on counting traffic, so it also starts with Windows again.
     if service::status(service::GUARD) == service::Status::Stopped {
         let _ = service::set_auto_start(service::GUARD, false);
@@ -246,6 +263,8 @@ pub fn uninstall() -> Result<()> {
     if !system::is_admin() {
         return Err(LdError::new(Code::NeedsAdmin, "Removing the services needs an administrator."));
     }
+    // The running helper service may hold a pause, and Windows keeps the filter for as long as it does.
+    let _ = service::stop(service::BROKER);
     restore_names()?;
     Held::default().end_test();
     let rules = Engine::open()?.remove_all()?;
@@ -275,6 +294,19 @@ mod tests {
         assert_eq!(newest(&ips("1.1.1.1 2606:4700::1111"), &ips("127.0.0.1 ::1")), ips("1.1.1.1 2606:4700::1111"), "the guard's own address is no choice");
         assert_eq!(newest(&ips("1.1.1.1 2606:4700::1111"), &ips("9.9.9.9 ::1")), ips("9.9.9.9 2606:4700::1111"));
         assert!(newest(&[], &[]).is_empty());
+        assert!(newest(&[], &ips("127.0.0.1 ::1")).is_empty(), "going back to the guard itself would end all lookups");
+        assert_eq!(newest(&[], &ips("127.0.0.2")), ips("127.0.0.2"), "another program of the person may listen there");
+    }
+
+    #[test]
+    fn old_servers_never_replace_a_newer_choice() {
+        let ips = |t: &str| netcfg::addresses(t);
+        let back = |now: &str, saved: &str| old_servers(&ips(now), &ips(saved), false);
+        assert_eq!(back("127.0.0.1", "1.1.1.1").as_deref(), Some("1.1.1.1"));
+        assert_eq!(back("127.0.0.1", "").as_deref(), Some(""), "back to automatic");
+        assert_eq!(back("", "1.1.1.1").as_deref(), Some("1.1.1.1"), "a program put it to automatic");
+        assert_eq!(back("9.9.9.9", "1.1.1.1"), None);
+        assert_eq!(back("127.0.0.1,9.9.9.9", "1.1.1.1").as_deref(), Some("9.9.9.9"));
     }
 
     #[test]

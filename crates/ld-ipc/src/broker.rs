@@ -37,6 +37,19 @@ pub enum Rule {
     Range(Range),
     /// The daily list of known bad networks, as one rule.
     BadNetworks(Vec<Range>),
+    /// Stops these browsers from opening pages without encryption on the internet.
+    Http(Vec<String>),
+}
+
+/// The programs that the rule about pages without encryption may name. Any other program needs such pages
+/// for good reasons: Windows checks certificates and fetches updates that way.
+const BROWSERS: [&str; 17] = [
+    "chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe", "vivaldi.exe", "iexplore.exe", "librewolf.exe", "waterfox.exe", "floorp.exe", "zen.exe", "arc.exe", "duckduckgo.exe",
+    "chromium.exe", "thorium.exe", "palemoon.exe", "browser.exe",
+];
+
+pub fn is_browser(path: &str) -> bool {
+    path.rsplit('\\').next().is_some_and(|name| BROWSERS.iter().any(|b| b.eq_ignore_ascii_case(name)))
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -143,6 +156,7 @@ impl Request {
             Action::AddRule(Rule::Address(ip)) => address_ok(*ip),
             Action::AddRule(Rule::Range(r)) => (8..=32).contains(&r.prefix) && address_ok(IpAddr::V4(r.base)),
             Action::AddRule(Rule::BadNetworks(v)) => (1..=20_000).contains(&v.len()) && v.iter().all(|r| (8..=32).contains(&r.prefix) && address_ok(IpAddr::V4(r.base)) && !r.base.is_private()),
+            Action::AddRule(Rule::Http(v)) => (1..=40).contains(&v.len()) && v.iter().all(|p| program_path_ok(p) && is_browser(p)),
             Action::RemoveRules(RemoveRules::These(ids)) => (1..=1000).contains(&ids.len()),
             Action::RemoveRules(RemoveRules::Pause { seconds }) => (1..=86_400).contains(seconds),
             Action::Adapter(AdapterChange::Address { adapter, settings }) => {
@@ -218,6 +232,12 @@ mod tests {
         assert!(refused(Action::VolumeOffline { letter: '\\' }));
         assert!(refused(Action::Adapter(AdapterChange::GuardNames { adapter: "{x}".into() })));
         assert!(refused(Action::AddRule(Rule::BadNetworks(vec!["192.168.0.0/16".parse().unwrap()]))), "a list may not cut off the home network");
+        let http = |p: &str| Action::AddRule(Rule::Http(vec![p.into()]));
+        assert!(Request::new(http(r"C:\Program Files\Google\Chrome\Application\Chrome.exe")).check().is_ok());
+        for bad in [r"C:\Windows\System32\svchost.exe", r"C:\Program Files\Antivirus\update.exe", r"C:\a\chrome.exe\update.exe", "chrome.exe"] {
+            assert!(refused(http(bad)), "only a browser may lose pages without encryption: {bad}");
+        }
+        assert!(refused(Action::AddRule(Rule::Http(vec![]))));
         assert!(Request { major: 99, action: Action::Guard { on: false } }.check().is_err());
     }
 

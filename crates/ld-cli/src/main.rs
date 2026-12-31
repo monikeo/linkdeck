@@ -39,6 +39,7 @@ fn ask(command: Command) -> Result<Reply> {
 fn may_ask(c: &Command) -> bool {
     match c {
         Command::GuardSet { traffic, websites } => *traffic || *websites,
+        Command::SettingsSet { key, value } => matches!(key.as_str(), "traffic" | "websites") && value != "off",
         Command::Block { target, .. } => matches!(target, BlockTarget::App(_)),
         _ => matches!(c, Command::AdapterAddress { .. } | Command::AdapterProfile { .. } | Command::DriverRollBack { .. }),
     }
@@ -69,6 +70,10 @@ fn run(what: What, json: bool) -> Result<Reply> {
             }
             ask(c)
         }
+        What::GuardOn { traffic, websites } => match ask(Command::Status)? {
+            Reply::State(s) => run(What::Ask(Command::GuardSet { traffic: traffic || s.settings.traffic, websites: websites || s.settings.websites }), json),
+            r => Ok(r),
+        },
         What::Devices(kind) => match ask(Command::Status)? {
             Reply::State(s) if json => Ok(Reply::Devices(s.devices.into_values().filter(|d| d.kind == kind).collect())),
             Reply::State(s) => Ok(Reply::Text(print::devices(&s, Some(kind), ld_win::system::now()))),

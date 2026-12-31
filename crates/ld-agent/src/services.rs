@@ -3,16 +3,19 @@
 
 use crate::engine::Msg;
 use crate::shared::Shared;
-use ld_core::blocklist::{ListSize, Range, normalize, valid_name};
+use ld_core::blocklist::{Range, normalize, valid_name};
 use ld_core::command::{BlockTarget, Connection, GuardStatus, Reply, Rule as Row};
 use ld_core::traffic::{Alert, Bytes, short_name, unusual_upload};
 use ld_core::model::Subject;
+use ld_core::rules::Reach;
 use ld_core::text::counted;
 use ld_core::{Code, LdError, Result};
-use ld_ipc::broker::{self, Action, AdapterChange, RemoveRules, Rule, program_path_ok};
+use ld_ipc::broker::{self, Action, AdapterChange, RemoveRules, Rule, is_browser, program_path_ok};
 use ld_ipc::guard::{Answer, Call, Config, HEALTH_NAME, Request, Response};
 use ld_ipc::{MAJOR, recv, send};
+use ld_store::StoredRule;
 use ld_win::net::{self, AdapterKind};
+use ld_win::netcfg;
 use ld_win::pipe::{self, Pipe};
 use ld_win::registry::install_number;
 use ld_win::service::{self, Status};
@@ -26,6 +29,17 @@ use std::time::Duration;
 
 /// How the rule with the public list of bad networks appears among the user's own rules.
 const BAD_NETWORKS: &str = "Known bad networks (Spamhaus DROP)";
+/// How the rule about pages without encryption appears there.
+const HTTP_PAGES: &str = "Pages without encryption (HTTP)";
+
+/// The setting behind one of LinkDeck's own two rules.
+pub fn own_rule(t: &BlockTarget) -> Option<&'static str> {
+    match t {
+        BlockTarget::App(t) if t == HTTP_PAGES => Some("http_pages"),
+        BlockTarget::Address(t) if t == BAD_NETWORKS => Some("bad_networks"),
+        _ => None,
+    }
+}
 
 fn lost(what: &str) -> impl Fn(std::io::Error) -> LdError + '_ {
     move |e| match e.kind() {
@@ -127,33 +141,69 @@ pub fn block_again(s: &Shared) -> Result<()> {
 
 // ---- Settings that reach the guard -------------------------------------------------------------
 
-fn config(s: &Shared) -> Config {
+fn config(s: &Shared, now: i64) -> Config {
     let x = s.settings();
-    let now = now();
     let mut block: Vec<String> = s.store().rules().unwrap_or_default().into_iter().filter_map(|r| if let BlockTarget::Site(n) = r.target { Some(n) } else { None }).collect();
     let mut allow = x.allow_sites;
-    let exceptions = {
-        let mut e = s.exceptions.lock().unwrap();
-        e.retain(|e| e.1 > now);
-        e.iter().map(|e| e.0.clone()).collect::<Vec<_>>()
-    };
+    let exceptions: Vec<String> = s.exceptions.lock().unwrap().iter().filter(|e| e.1 > now).map(|e| e.0.clone()).collect();
     // An exception for a moment also beats the user's own rule for the same name.
     block.retain(|b| !exceptions.contains(b));
     allow.extend(exceptions);
-    Config { traffic: x.traffic, websites: x.websites, threats: x.threat_list, bad_networks: x.bad_networks, block, allow, name_server: x.name_server }
+    Config {
+        traffic: x.traffic,
+        websites: x.websites,
+        threats: x.threat_list,
+        ads: x.ads_list,
+        adult: x.adult_sites,
+        safe_search: x.safe_search,
+        youtube: x.youtube,
+        around: x.ways_around,
+        bad_networks: x.bad_networks,
+        block,
+        allow,
+        name_server: x.name_server,
+    }
 }
 
-/// Sends the current settings to the guard, if it runs.
-pub fn configure(s: &Shared) -> Result<()> {
-    if service::status(service::GUARD) == Status::Running {
-        let c = config(s);
-        let websites = c.websites;
+/// Sends the current settings to the guard, if it runs. Returns whether it blocks websites with them now.
+fn send_settings(s: &Shared) -> Result<bool> {
+    // One after another, so the guard never ends up with the older ones.
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap();
+    let at = now();
+    let c = config(s, at);
+    let (websites, runs) = (c.websites, service::status(service::GUARD) == Status::Running);
+    if runs {
         guard(Request::Configure(c))?;
-        if websites {
-            clear_names(s);
-        }
+    }
+    if runs || !websites {
+        // What has ended is forgotten only now that the guard knows. Before that, it is sent again.
+        s.exceptions.lock().unwrap().retain(|e| e.1 > at);
+    }
+    Ok(runs && websites)
+}
+
+pub fn configure(s: &Shared) -> Result<()> {
+    if send_settings(s)? {
+        clear_names(s);
     }
     Ok(())
+}
+
+/// The guard starts with the settings from its last time. If the agent ended while a website was allowed for a
+/// moment, the guard would allow it for ever, so it gets the settings once after each start.
+pub fn remind_guard(s: &Shared) {
+    for _ in 0..6 {
+        if !s.settings().websites {
+            return;
+        }
+        if send_settings(s).is_ok_and(|done| done) {
+            return;
+        }
+        // Right after the PC starts, the guard may need a moment more.
+        std::thread::sleep(Duration::from_secs(20));
+    }
+    s.log("the guard did not get its settings");
 }
 
 /// Windows remembers the address of a site for minutes or hours. Without this, a site that was just visited
@@ -171,24 +221,34 @@ pub fn set_guard(s: &Arc<Shared>, traffic: bool, websites: bool) -> Result<Reply
     if (traffic || websites) && !running {
         broker(Action::Guard { on: true })?;
     }
+    if !websites && (before.websites || netcfg::sent_here()) {
+        // First of all, because afterwards nobody answers the lookups that still come here.
+        broker(Action::Adapter(AdapterChange::RestoreNames))?;
+    }
     let save = |t: bool, w: bool| {
         s.change_settings(|x| {
             (x.traffic, x.websites) = (t, w);
             Ok(())
         })
     };
-    save(traffic, websites)?;
-    configure(s)?;
-    if websites && !before.websites
-        && let Err(e) = send_names_to_guard() {
-            // Half a change would count as “on” while nothing is blocked.
-            let _ = broker(Action::Adapter(AdapterChange::RestoreNames));
-            save(traffic, false)?;
-            configure(s)?;
-            return Err(e);
+    let change = || {
+        save(traffic, websites)?;
+        configure(s)?;
+        if websites && !(before.websites && netcfg::sent_here()) { send_names_to_guard() } else { Ok(()) }
+    };
+    if let Err(e) = change() {
+        // Half a change would count as “on” while nothing is blocked. But as long as Windows sends its
+        // lookups here, the guard has to stay and answer them.
+        let wanted_now = websites && !before.websites;
+        if !wanted_now || broker(Action::Adapter(AdapterChange::RestoreNames)).is_ok() {
+            save(before.traffic, before.websites && websites)?;
+            let _ = configure(s);
+            if !running && !before.traffic && !(before.websites && websites) {
+                let _ = broker(Action::Guard { on: false });
+            }
         }
-    if !websites && before.websites {
-        broker(Action::Adapter(AdapterChange::RestoreNames))?;
+        announce(s, None);
+        return Err(e);
     }
     if !traffic && !websites && running {
         broker(Action::Guard { on: false })?;
@@ -230,6 +290,7 @@ fn is_filter(t: &BlockTarget) -> bool {
 fn tidy(target: BlockTarget) -> Result<BlockTarget> {
     let bad = |m: String| LdError::new(Code::BadRequest, m);
     Ok(match target {
+        BlockTarget::App(p) if p == HTTP_PAGES => BlockTarget::App(p),
         BlockTarget::App(p) => {
             let p = p.trim().trim_matches('"').replace('/', "\\");
             if !program_path_ok(&p) {
@@ -270,11 +331,12 @@ pub fn forget_lost_rules(s: &Shared) {
     if gone == 0 {
         return;
     }
-    let networks = |x: &mut ld_core::settings::Settings| {
-        x.bad_networks = false;
+    let rules = |x: &mut ld_core::settings::Settings| {
+        (x.bad_networks, x.http_pages) = (false, false);
+        x.http_browsers.clear();
         Ok(())
     };
-    if let Err(e) = s.change_settings(networks) {
+    if let Err(e) = s.change_settings(rules) {
         s.log(&format!("settings not saved: {}", e.code.as_str()));
     }
     s.log(&format!("{gone} block rules of an earlier installation are gone"));
@@ -282,30 +344,65 @@ pub fn forget_lost_rules(s: &Shared) {
     s.post(Msg::Notice { about: "rules".into(), title, text: format!("LinkDeck was uninstalled in between, which removed {} from Windows. Block again what you still want blocked.", if gone == 1 { "1 rule".into() } else { format!("{gone} rules") }) });
 }
 
+/// Takes a name off the list of websites that are always allowed, which would win over a rule for the same name.
+fn forget_exception(s: &Shared, name: &str) -> Result<bool> {
+    let mut found = {
+        let mut e = s.exceptions.lock().unwrap();
+        let before = e.len();
+        e.retain(|e| e.0 != name);
+        e.len() < before
+    };
+    if s.settings().allow_sites.iter().any(|a| normalize(a) == name) {
+        found = true;
+        s.change_settings(|x| {
+            x.allow_sites.retain(|a| normalize(a) != name);
+            Ok(())
+        })?;
+    }
+    Ok(found)
+}
+
+/// The allowed website that keeps `name` open although a rule blocks it, such as example.com for www.example.com.
+fn allowed_above<'a>(allowed: &'a [String], name: &str) -> Option<&'a String> {
+    allowed.iter().find(|a| name.strip_suffix(normalize(a).as_str()).is_some_and(|rest| rest.ends_with('.')))
+}
+
 pub fn block(s: &Arc<Shared>, target: BlockTarget, seconds: Option<u64>) -> Result<Reply> {
     let target = tidy(target)?;
-    if s.store().find_rule(&target)?.is_some() {
-        return Ok(Reply::Done(format!("{} is blocked already.", label(&target))));
-    }
-    let expires = seconds.map(|n| now() + n as i64);
-    let filters = match &target {
-        BlockTarget::App(p) => {
-            if !Path::new(p).exists() {
-                return Err(LdError::new(Code::NotFound, format!("There is no program at {p}.")));
-            }
-            add_filter(Rule::App(p.clone()))?
-        }
-        BlockTarget::Address(a) => match a.parse::<IpAddr>() {
-            Ok(ip) => add_filter(Rule::Address(ip))?,
-            Err(_) => add_filter(Rule::Range(a.parse().map_err(|_| LdError::new(Code::BadRequest, format!("“{a}” is not an address.")))?))?,
-        },
-        BlockTarget::Site(_) => {
-            if !s.settings().websites {
-                return Err(LdError::new(Code::NeedsGuard, "Website blocking is off. Turn it on under Traffic first."));
-            }
-            vec![]
-        }
+    let site = if let BlockTarget::Site(n) = &target { Some(n.clone()) } else { None };
+    let freed = match &site {
+        Some(n) if s.settings().websites => forget_exception(s, n)?,
+        _ => false,
     };
+    let above = || {
+        let allowed = s.settings().allow_sites;
+        let by = site.as_deref().and_then(|n| allowed_above(&allowed, n));
+        by.map(|a| format!(" It still opens, because you always allow {a}.")).unwrap_or_default()
+    };
+    let expires = seconds.map(|n| now() + n as i64);
+    let until = seconds.map(|n| format!(" for {}", duration_text(n))).unwrap_or_default();
+    let there = s.store().find_rule(&target)?;
+    if let Some(r) = there {
+        let later = lasts_longer(expires, r.expires_at);
+        let expires = if later { expires } else { r.expires_at };
+        if is_incomplete(&r) {
+            let _one = ONE_OWN_RULE.lock().unwrap();
+            replace_rule(s, &target, filter_rule(&target)?, expires)?;
+        } else if later {
+            s.store().add_rule(install_number(), &target, &r.filters, now(), expires)?;
+        }
+        if freed {
+            configure(s)?;
+        }
+        if later {
+            announce(s, None);
+        }
+        return Ok(Reply::Done(format!("{} is blocked{}.{}", label(&target), if later { until.as_str() } else { " already" }, above())));
+    }
+    if site.is_some() && !s.settings().websites {
+        return Err(LdError::new(Code::NeedsGuard, "Website blocking is off. Turn it on under Traffic first."));
+    }
+    let filters = filter_rule(&target)?.map(add_filter).transpose()?.unwrap_or_default();
     let saved = s.store().add_rule(install_number(), &target, &filters, now(), expires);
     let done = saved.and_then(|id| if is_filter(&target) { Ok(id) } else { configure(s).map(|()| id).inspect_err(|_| drop(s.store().remove_rule(id))) });
     if let Err(e) = done {
@@ -316,9 +413,54 @@ pub fn block(s: &Arc<Shared>, target: BlockTarget, seconds: Option<u64>) -> Resu
         return Err(e);
     }
     announce(s, None);
-    let until = seconds.map(|n| format!(" for {}", duration_text(n))).unwrap_or_default();
-    let open = if is_filter(&target) { " Connections that are open already stay until they close." } else { "" };
+    let open = if is_filter(&target) { " Connections that are open already stay until they close.".into() } else { above() };
     Ok(Reply::Done(format!("{} is blocked{until}.{open}", label(&target))))
+}
+
+/// What Windows has to enforce for this target. Websites are the guard's work.
+fn filter_rule(target: &BlockTarget) -> Result<Option<Rule>> {
+    Ok(Some(match target {
+        BlockTarget::App(p) => {
+            if !Path::new(p).exists() {
+                return Err(LdError::new(Code::NotFound, format!("There is no program at {p}.")));
+            }
+            Rule::App(p.clone())
+        }
+        BlockTarget::Address(a) => match a.parse::<IpAddr>() {
+            Ok(ip) => Rule::Address(ip),
+            Err(_) => Rule::Range(a.parse().map_err(|_| LdError::new(Code::BadRequest, format!("“{a}” is not an address.")))?),
+        },
+        BlockTarget::Site(_) => return Ok(None),
+    }))
+}
+
+/// Whether blocking until `new` ends later than until `old`. `None` never ends.
+fn lasts_longer(new: Option<i64>, old: Option<i64>) -> bool {
+    old.is_some_and(|old| new.is_none_or(|new| new > old))
+}
+
+/// A rule from version 0.1.0. It stops only what this PC starts, and has half of the filters.
+fn is_incomplete(r: &StoredRule) -> bool {
+    own_rule(&r.target).is_none()
+        && match r.target {
+            BlockTarget::App(_) => r.filters.len() < 4,
+            BlockTarget::Address(_) => r.filters.len() < 2,
+            BlockTarget::Site(_) => false,
+        }
+}
+
+/// Adds the other direction to rules from version 0.1.0. For a program the helper service would ask the
+/// person again, so that waits until they block it once more.
+pub fn complete_old_rules(s: &Shared) {
+    let rules = s.store().rules().unwrap_or_default();
+    for r in rules.into_iter().filter(|r| !s.careful && matches!(r.target, BlockTarget::Address(_)) && is_incomplete(r)) {
+        let _one = ONE_OWN_RULE.lock().unwrap();
+        // The person may have taken it back in the meantime.
+        let still = s.store().find_rule(&r.target).is_ok_and(|x| x.is_some());
+        if still && let Err(e) = filter_rule(&r.target).and_then(|new| replace_rule(s, &r.target, new, r.expires_at)) {
+            s.log(&format!("an old rule keeps one direction: {}", e.code.as_str()));
+        }
+    }
 }
 
 fn add_filter(rule: Rule) -> Result<Vec<u64>> {
@@ -347,10 +489,16 @@ fn duration_text(seconds: u64) -> String {
 
 pub fn unblock(s: &Arc<Shared>, target: BlockTarget, seconds: Option<u64>) -> Result<Reply> {
     let target = tidy(target)?;
+    match own_rule(&target).filter(|_| seconds.is_none()) {
+        Some("http_pages") => return set_http(s, false),
+        Some(_) => return set_bad_networks(s, false),
+        None => {}
+    }
     let rule = s.store().find_rule(&target)?;
     if let (BlockTarget::Site(name), Some(n)) = (&target, seconds) {
-        s.exceptions.lock().unwrap().push((name.clone(), now() + n as i64));
-        configure(s)?;
+        let exception = (name.clone(), now() + n as i64);
+        s.exceptions.lock().unwrap().push(exception.clone());
+        configure(s).inspect_err(|_| s.exceptions.lock().unwrap().retain(|e| *e != exception))?;
         announce(s, None);
         return Ok(Reply::Done(format!("{name} is allowed for {}.", duration_text(n))));
     }
@@ -359,23 +507,20 @@ pub fn unblock(s: &Arc<Shared>, target: BlockTarget, seconds: Option<u64>) -> Re
     }
     match (rule, &target) {
         (Some(r), _) => {
-            if !r.filters.is_empty() {
-                broker(Action::RemoveRules(RemoveRules::These(r.filters)))?;
+            take_back(s, r)?;
+            if let BlockTarget::Site(name) = &target
+                && let Some(by) = who_blocks(s, name)
+            {
+                return Ok(Reply::Done(format!("{name} is off your own list, but {by} still refuses it. Allow it once more to open it anyway.")));
             }
-            s.store().remove_rule(r.id)?;
-            if !is_filter(&target) {
-                configure(s)?;
-            } else if target == BlockTarget::Address(BAD_NETWORKS.into()) {
-                s.change_settings(|x| {
-                    x.bad_networks = false;
-                    Ok(())
-                })?;
-            }
+            return Ok(Reply::Done(format!("{} is allowed again.", label(&target))));
         }
         // The name is on a public list, so the user's own exception is what helps.
         (None, BlockTarget::Site(name)) if who_blocks(s, name).is_some() => {
             s.change_settings(|x| {
-                x.allow_sites.push(name.clone());
+                if !x.allow_sites.contains(name) {
+                    x.allow_sites.push(name.clone());
+                }
                 Ok(())
             })?;
             configure(s)?;
@@ -387,8 +532,37 @@ pub fn unblock(s: &Arc<Shared>, target: BlockTarget, seconds: Option<u64>) -> Re
     Ok(Reply::Done(format!("{} is allowed again.", label(&target))))
 }
 
+/// Removes one of the person's own rules.
+fn take_back(s: &Shared, r: StoredRule) -> Result<()> {
+    {
+        let _one = ONE_OWN_RULE.lock().unwrap();
+        if !r.filters.is_empty() {
+            broker(Action::RemoveRules(RemoveRules::These(r.filters)))?;
+        }
+        s.store().remove_rule(r.id)?;
+    }
+    if !is_filter(&r.target) {
+        configure(s)?;
+    }
+    *s.own_block.lock().unwrap() = None;
+    announce(s, None);
+    Ok(())
+}
+
+/// Ends a rule because its time is up, or because somebody undoes a block. It never adds an exception, and a
+/// rule that is gone already is fine.
+pub fn end_block(s: &Shared, target: BlockTarget, only_due: bool) -> Result<Reply> {
+    let target = tidy(target)?;
+    let rule = s.store().find_rule(&target)?;
+    if let Some(r) = rule.filter(|r| !only_due || r.expires_at.is_some_and(|t| t <= now())) {
+        take_back(s, r)?;
+    }
+    Ok(Reply::Done(format!("{} is off your own list.", label(&target))))
+}
+
 pub fn list(s: &Shared) -> Result<Reply> {
     let kind = |t: &BlockTarget| match t {
+        BlockTarget::App(t) if t == HTTP_PAGES => "browsers",
         BlockTarget::App(_) => "program",
         BlockTarget::Address(_) => "address",
         BlockTarget::Site(_) => "website",
@@ -402,7 +576,11 @@ pub fn list(s: &Shared) -> Result<Reply> {
             Row { id: r.id, kind: kind(&r.target).into(), target: target.clone(), expires_at: r.expires_at }
         })
         .collect();
-    Ok(Reply::Blocks { rules, guard: status_checked(s) })
+    let recent = match s.settings().websites.then(|| guard(Request::Recent)) {
+        Some(Ok(Answer::Recent(r))) => r,
+        _ => vec![],
+    };
+    Ok(Reply::Blocks { rules, guard: status_checked(s), recent })
 }
 
 pub fn pause(s: &Shared, seconds: u64) -> Result<Reply> {
@@ -438,14 +616,14 @@ pub fn resume(s: &Shared) -> Result<Reply> {
 
 /// The big button for someone in trouble: afterwards nothing of LinkDeck blocks anything.
 pub fn clear(s: &Shared) -> Result<Reply> {
+    let _one = ONE_OWN_RULE.lock().unwrap();
     if s.store().rules()?.iter().any(|r| is_filter(&r.target)) || service::status(service::BROKER) != Status::Missing {
         broker(Action::RemoveRules(RemoveRules::All))?;
     }
     s.store().clear_rules()?;
     s.exceptions.lock().unwrap().clear();
     s.change_settings(|x| {
-        x.bad_networks = false;
-        x.threat_list = ListSize::Off;
+        x.block_nothing();
         Ok(())
     })?;
     configure(s)?;
@@ -453,43 +631,165 @@ pub fn clear(s: &Shared) -> Result<Reply> {
     Ok(Reply::Done("Every block rule is removed, and the public lists are off. LinkDeck blocks nothing now.".into()))
 }
 
+// ---- LinkDeck's own two rules ------------------------------------------------------------------
+
+/// These rules change because of the person, the network and the clock, but only once at a time.
+static ONE_OWN_RULE: Mutex<()> = Mutex::new(());
+
+/// Puts `rule` in the place of the one that is there. The new one comes first and the old one leaves after it,
+/// so there is no moment without one. While both are in Windows both are on record, so whatever fails in
+/// between, no filter is left that nobody could remove. The caller holds the lock above.
+fn replace_rule(s: &Shared, target: &BlockTarget, rule: Option<Rule>, expires: Option<i64>) -> Result<()> {
+    let old = s.store().find_rule(target)?;
+    let new = rule.map(add_filter).transpose()?;
+    let record = |ids: &[u64]| s.store().add_rule(install_number(), target, ids, now(), expires);
+    let mut filters = old.as_ref().map(|r| r.filters.clone()).unwrap_or_default();
+    if let Some(ids) = &new
+        && let Err(e) = record(&[ids.as_slice(), &filters].concat()) {
+            let _ = broker(Action::RemoveRules(RemoveRules::These(ids.clone())));
+            return Err(e);
+        }
+    if !filters.is_empty() {
+        broker(Action::RemoveRules(RemoveRules::These(std::mem::take(&mut filters))))?;
+    }
+    match (new, old) {
+        (Some(ids), _) => record(&ids).map(|_| ()),
+        (None, Some(r)) => s.store().remove_rule(r.id),
+        (None, None) => Ok(()),
+    }
+}
+
+// ---- Pages without encryption ------------------------------------------------------------------
+
+/// The browsers on this PC that the rule may name.
+fn browsers() -> Vec<String> {
+    let mut all = ld_win::registry::browsers();
+    all.retain(|p| is_browser(p) && program_path_ok(p) && Path::new(p).exists());
+    all.truncate(40);
+    all
+}
+
+/// Which browsers the rule should name now. A network that asks for a sign-in often does so on a page without
+/// encryption, so the rule rests there.
+fn covered(on: bool, reach: Reach, installed: impl FnOnce() -> Vec<String>) -> Vec<String> {
+    if on && reach != Reach::SignInPage { installed() } else { vec![] }
+}
+
+/// Makes Windows' rule fit the settings, the browsers on this PC and the network. Returns whether anything
+/// changed.
+fn tend_http(s: &Shared) -> Result<bool> {
+    let _one = ONE_OWN_RULE.lock().unwrap();
+    let target = BlockTarget::App(HTTP_PAGES.into());
+    let x = s.settings();
+    let there = s.store().find_rule(&target)?.is_some();
+    let wanted = covered(x.http_pages, net::reach(), browsers);
+    if there != wanted.is_empty() && x.http_browsers == wanted {
+        return Ok(false);
+    }
+    replace_rule(s, &target, (!wanted.is_empty()).then(|| Rule::Http(wanted.clone())), None)?;
+    s.change_settings(|x| {
+        x.http_browsers = wanted;
+        Ok(())
+    })?;
+    Ok(true)
+}
+
+/// After a change of the network, and once after the start.
+pub fn follow_http(s: &Shared) {
+    if s.careful {
+        return;
+    }
+    match tend_http(s) {
+        Ok(true) => s.post(Msg::Tell(Subject::Blocking)),
+        Ok(false) => {}
+        Err(e) => s.log(&format!("the rule about pages without encryption stays as it is: {}", e.code.as_str())),
+    }
+}
+
+/// Whether browsers may open pages without encryption from the internet.
+pub fn set_http(s: &Arc<Shared>, on: bool) -> Result<Reply> {
+    if on && browsers().is_empty() {
+        return Err(LdError::new(Code::NotFound, "LinkDeck found no browser that it knows on this PC, so there is nothing to block."));
+    }
+    let save = |on: bool| {
+        s.change_settings(|x| {
+            x.http_pages = on;
+            Ok(())
+        })
+    };
+    let before = s.settings().http_pages;
+    save(on)?;
+    if let Err(e) = tend_http(s) {
+        save(before)?;
+        // The rule can be there although the last step failed, and with the switch off nobody looks after it.
+        let _ = tend_http(s);
+        return Err(e);
+    }
+    announce(s, None);
+    Ok(Reply::Done(
+        match (on, s.settings().http_browsers.is_empty()) {
+            (true, false) => "Browsers no longer open pages without encryption from the internet. Pages that are open already stay.",
+            (true, true) => "This network asks you to sign in first. After that, browsers no longer open pages without encryption.",
+            (false, _) => "Browsers open pages without encryption again.",
+        }
+        .into(),
+    ))
+}
+
 pub fn update_lists(s: &Shared) -> Result<Reply> {
     let Answer::Updated { names, networks, note } = guard(Request::UpdateLists)? else {
         return Err(LdError::new(Code::Protocol, "The guard gave an unexpected answer."));
     };
-    if s.settings().bad_networks {
-        update_bad_networks(s)?;
-    }
+    update_bad_networks(s)?;
     let more = note.map(|n| format!(" {n}")).unwrap_or_default();
     Ok(Reply::Done(format!("The lists are up to date: {} site names and {} networks.{more}", counted(names), counted(networks))))
 }
 
-/// Puts the newest list of bad networks into one Windows rule, and only then removes the old one.
-fn update_bad_networks(s: &Shared) -> Result<()> {
-    let Answer::BadNetworks(list) = guard(Request::BadNetworks)? else {
-        return Err(LdError::new(Code::Protocol, "The guard gave an unexpected answer."));
-    };
-    let target = BlockTarget::Address(BAD_NETWORKS.into());
-    let old = s.store().find_rule(&target)?;
-    let ids = add_filter(Rule::BadNetworks(list))?;
-    if let Some(r) = old {
-        broker(Action::RemoveRules(RemoveRules::These(r.filters)))?;
-        s.store().remove_rule(r.id)?;
+fn bad_networks() -> Result<Rule> {
+    match guard(Request::BadNetworks)? {
+        Answer::BadNetworks(list) => Ok(Rule::BadNetworks(list)),
+        _ => Err(LdError::new(Code::Protocol, "The guard gave an unexpected answer.")),
     }
-    s.store().add_rule(install_number(), &target, &ids, now(), None)?;
-    Ok(())
 }
 
-pub fn set_bad_networks(s: &Arc<Shared>, on: bool) -> Result<()> {
-    if on {
-        update_bad_networks(s)?;
-        announce(s, None);
-    } else if let Some(r) = { s.store().find_rule(&BlockTarget::Address(BAD_NETWORKS.into()))? } {
-        broker(Action::RemoveRules(RemoveRules::These(r.filters)))?;
-        s.store().remove_rule(r.id)?;
-        announce(s, None);
+/// Brings the rule about bad networks up to date, if it is wanted.
+fn update_bad_networks(s: &Shared) -> Result<()> {
+    if !s.settings().bad_networks {
+        return Ok(());
     }
-    Ok(())
+    // The download can take a while, and other rules do not wait for it.
+    let new = bad_networks()?;
+    let _one = ONE_OWN_RULE.lock().unwrap();
+    if !s.settings().bad_networks {
+        return Ok(());
+    }
+    replace_rule(s, &BlockTarget::Address(BAD_NETWORKS.into()), Some(new), None)
+}
+
+/// True when the rule about bad networks is a day old, or missing.
+fn networks_are_old(s: &Shared) -> Result<bool> {
+    Ok(s.store().find_rule(&BlockTarget::Address(BAD_NETWORKS.into()))?.is_none_or(|r| now() - r.created_at >= 86_400))
+}
+
+pub fn set_bad_networks(s: &Arc<Shared>, on: bool) -> Result<Reply> {
+    let new = if on { Some(bad_networks()?) } else { None };
+    {
+        let _one = ONE_OWN_RULE.lock().unwrap();
+        let target = BlockTarget::Address(BAD_NETWORKS.into());
+        replace_rule(s, &target, new, None)?;
+        let saved = s.change_settings(|x| {
+            x.bad_networks = on;
+            Ok(())
+        });
+        if let Err(e) = saved {
+            if on {
+                let _ = replace_rule(s, &target, None, None);
+            }
+            return Err(e);
+        }
+    }
+    follow_guard(s);
+    Ok(Reply::Done(if on { "Networks run by criminals are blocked, for every program." } else { "Networks run by criminals are no longer blocked." }.into()))
 }
 
 /// The LinkDeck rule that refuses this name, if one does.
@@ -611,16 +911,23 @@ pub fn follow_guard(s: &Arc<Shared>) {
     }
 }
 
-/// On the very first run every program is new. That is not worth a hundred notices.
-static LEARNING: AtomicBool = AtomicBool::new(true);
+/// On the first day, and after “Delete my history”, every program is new. That is not worth a hundred notices.
+fn learning(first: Option<i64>, now: i64) -> bool {
+    first.is_none_or(|t| now - t < 86_400)
+}
 
 /// Writes down what the guard counted, and tells about programs that are online for the first time.
 fn keep(s: &Shared, hour: i64, programs: &[(String, Bytes)], fresh: Vec<(String, IpAddr)>) -> Result<()> {
     if !programs.is_empty() {
         s.store().add_traffic(hour, programs)?;
     }
+    if fresh.is_empty() {
+        return Ok(());
+    }
+    let quiet = learning(s.store().first_app()?, now());
     for (app, to) in fresh {
-        if s.store().remember_app(&app, now())? && !LEARNING.load(Ordering::SeqCst) {
+        let new = s.store().remember_app(&app, now())?;
+        if new && !quiet {
             first_connection(s, app, to);
         }
     }
@@ -641,13 +948,19 @@ pub fn collect(s: &Shared) {
 
 fn follow(s: &Shared) -> Result<()> {
     let mut p = guard_pipe()?;
-    LEARNING.store(!s.store().known_apps()?.iter().any(|a| !a.starts_with("lan:")), Ordering::SeqCst);
     let mut alerted: HashMap<String, i64> = HashMap::new();
-    let mut lists_at = now();
+    let mut tried = 0;
     loop {
         let x = s.settings();
         if !x.traffic && !x.bad_networks {
             return Ok(());
+        }
+        // The age counts from the rule itself, so it also gets new on a PC that never runs a whole day.
+        if x.bad_networks && now() - tried >= 3000 && networks_are_old(s)? {
+            tried = now();
+            if let Err(e) = update_bad_networks(s) {
+                s.log(&format!("bad networks not updated: {}", e.code.as_str()));
+            }
         }
         let hour = now() / 3600;
         let wait = 3600 - now().rem_euclid(3600);
@@ -655,14 +968,7 @@ fn follow(s: &Shared) -> Result<()> {
         let Answer::Rates { programs, fresh, .. } = ask(&mut p, Request::Next { seconds: wait as u32 })? else { return Ok(()) };
         keep(s, hour, &programs, fresh)?;
         if now() / 3600 != hour {
-            LEARNING.store(false, Ordering::SeqCst);
             unusual(s, &mut alerted)?;
-            if x.bad_networks && now() - lists_at > 86_400 {
-                lists_at = now();
-                if let Err(e) = update_bad_networks(s) {
-                    s.log(&format!("bad networks not updated: {}", e.code.as_str()));
-                }
-            }
         }
     }
 }
@@ -717,9 +1023,54 @@ mod tests {
         }
         assert_eq!(tidy(BlockTarget::App("\"C:/Tools/x.exe\"".into())).unwrap(), BlockTarget::App("C:\\Tools\\x.exe".into()));
         assert!(tidy(BlockTarget::App("x.exe".into())).is_err());
+        assert!(tidy(BlockTarget::App(HTTP_PAGES.into())).is_ok(), "LinkDeck's own rule can be allowed again from the list");
         assert_eq!(tidy(BlockTarget::Address("2001:DB8::1".into())).unwrap(), BlockTarget::Address("2001:db8::1".into()));
         assert_eq!(tidy(BlockTarget::Address("203.0.113.0/24".into())).unwrap(), BlockTarget::Address("203.0.113.0/24".into()));
         assert!(tidy(BlockTarget::Address("203.0.113".into())).is_err());
+    }
+
+    #[test]
+    fn a_longer_block_wins() {
+        assert!(lasts_longer(None, Some(5)) && lasts_longer(Some(6), Some(5)));
+        assert!(!lasts_longer(Some(5), Some(5)) && !lasts_longer(Some(9), None) && !lasts_longer(None, None));
+    }
+
+    #[test]
+    fn rules_from_the_first_version_lack_a_direction() {
+        let rule = |target, filters: usize| StoredRule { id: 1, target, filters: vec![7; filters], created_at: 0, expires_at: None };
+        let (app, address) = (BlockTarget::App(r"C:\x.exe".into()), BlockTarget::Address("203.0.113.7".into()));
+        assert!(is_incomplete(&rule(app.clone(), 2)) && is_incomplete(&rule(address.clone(), 1)));
+        assert!(!is_incomplete(&rule(app, 4)) && !is_incomplete(&rule(address, 2)));
+        for own in [BlockTarget::App(HTTP_PAGES.into()), BlockTarget::Address(BAD_NETWORKS.into()), BlockTarget::Site("bad.example".into())] {
+            assert!(!is_incomplete(&rule(own, 0)));
+        }
+    }
+
+    #[test]
+    fn the_first_day_brings_no_notices() {
+        assert!(learning(None, 1000) && learning(Some(1000), 1000 + 86_399));
+        assert!(!learning(Some(1000), 1000 + 86_400));
+    }
+
+    #[test]
+    fn an_allowed_website_covers_what_is_below_it() {
+        let allowed = ["Shop.Example".to_string(), "le.example".to_string()];
+        assert_eq!(allowed_above(&allowed, "www.shop.example"), Some(&allowed[0]));
+        for name in ["shop.example", "myshop.example", "example", "simple.example"] {
+            assert_eq!(allowed_above(&allowed, name), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_rule_about_http_rests_on_a_sign_in_page() {
+        let installed = || vec![r"C:\Program Files\X\firefox.exe".to_string()];
+        assert_eq!(covered(true, Reach::Online, installed).len(), 1);
+        assert_eq!(covered(true, Reach::None, installed).len(), 1, "it is ready before the network is");
+        assert!(covered(true, Reach::SignInPage, installed).is_empty());
+        assert!(covered(false, Reach::Online, || panic!("nobody needs to look")).is_empty());
+        for p in browsers() {
+            assert!(broker::Request::new(Action::AddRule(Rule::Http(vec![p.clone()]))).check().is_ok(), "{p}");
+        }
     }
 
     #[test]

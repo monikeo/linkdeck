@@ -471,6 +471,8 @@ impl Desk {
                         self.trial_timer = Some(cx.set_timeout(TRIAL, Msg::TrialOver));
                     }
                     "keep" | "restore" => self.trial = false,
+                    // The answer was about the time before.
+                    k if k.starts_with("allow:") => drop(self.shown.remove(screens::SITE_CHECK)),
                     k if k.starts_with("join:") => (self.password, self.open) = (Secret::default(), None),
                     k if k.starts_with("pair:") => {
                         self.shown.remove("nearby");
@@ -494,7 +496,12 @@ impl Desk {
                 });
                 self.say(false, message, close, cx);
             }
-            Ok(Reply::Repair { finding, outcome, .. }) => self.repaired(finding, outcome, cx),
+            Ok(Reply::Repair { finding, outcome, .. }) => {
+                if matches!(outcome, Outcome::Fixed | Outcome::NotApplicable) {
+                    self.forget_faults(|f| screens::fault_key(f) == key);
+                }
+                self.repaired(finding, outcome, cx);
+            }
             Ok(Reply::Plan(found)) => {
                 let text = match found.len() {
                     0 => "No faults found.".to_string(),
@@ -532,6 +539,13 @@ impl Desk {
         }
     }
 
+    /// Takes faults out of the result of the last check, which nobody else keeps up to date.
+    fn forget_faults(&mut self, over: impl Fn(&Finding) -> bool) {
+        if let Some(Reply::Plan(found)) = self.shown.get_mut("check") {
+            found.retain(|f| !over(f));
+        }
+    }
+
     fn repaired(&mut self, finding: Option<Finding>, outcome: Outcome, cx: &ComponentContext<Self>) {
         let title = finding.as_ref().map_or("The fault".to_string(), |f| format!("“{}”", f.title));
         match outcome {
@@ -564,8 +578,9 @@ impl Desk {
         self.patience = Some(cx.set_timeout(PATIENCE, Msg::Patience));
         self.tick = None;
         for &what in self.needs() {
-            // Lists that nobody announces are read again on every visit.
-            if what.subject().is_none()
+            // Lists that nobody announces are read again on every visit. The Blocked tab has parts of that
+            // kind: the names refused lately, and the lists on their way.
+            if (what.subject().is_none() || what == What::Blocks && self.tab == 3)
                 && let Some(l) = self.lists.get_mut(&what) {
                     l.old = true;
                 }
@@ -609,11 +624,20 @@ impl Desk {
         if cables(&n.state) != cables(&self.state) {
             self.lists.entry(What::Addresses).or_default().old = true;
         }
+        let back = n.up == Up::Ready && self.up != Up::Ready;
         for (what, l) in &mut self.lists {
-            l.old |= what.subject().is_some_and(|s| n.stale.contains(&s));
+            l.old |= back || what.subject().is_some_and(|s| n.stale.contains(&s));
         }
+        if n.stale.contains(&Subject::Blocking) {
+            // The answer was about the rules of before.
+            self.shown.remove(screens::SITE_CHECK);
+        }
+        let has = |all: &[Finding], f: &Finding| all.iter().any(|x| x.rule == f.rule && x.device == f.device);
+        let was = self.state.clone();
+        self.forget_faults(|f| has(&was.faults, f) && !has(&n.state.faults, f));
         // The question was about this very fault. If it is gone, so is the question.
-        if self.consent.as_ref().is_some_and(|c| !n.state.faults.iter().any(|f| f.rule == c.rule && f.device == c.device)) {
+        let checked = matches!(self.shown.get("check"), Some(Reply::Plan(p)) if self.consent.as_ref().is_some_and(|c| has(p, c)));
+        if !checked && self.consent.as_ref().is_some_and(|c| !has(&n.state.faults, c)) {
             self.consent = None;
         }
         let open = |s: &State| s.devices.values().find(|x| self.is_open(&screens::device_key(x))).cloned();
@@ -721,11 +745,18 @@ impl Component for Desk {
                 if what == What::Traffic && self.seen && self.page == Page::Traffic && self.tab == 0 {
                     self.tick = Some(cx.set_timeout(Duration::from_secs(1), Msg::Tick));
                 }
+                // Nobody announces that a list has arrived.
+                if what == What::Blocks && self.seen && screens::is_fetching(self) {
+                    self.tick = Some(cx.set_timeout(Duration::from_secs(if screens::is_late(self) { 60 } else { 3 }), Msg::Tick));
+                }
                 self.refresh(cx);
             }
             Msg::Tick => {
                 if self.seen && self.page == Page::Traffic && self.tab == 0 {
                     self.read(What::Traffic, cx);
+                }
+                if self.seen && screens::is_fetching(self) {
+                    self.read(What::Blocks, cx);
                 }
             }
             Msg::Again(what) => self.read(what, cx),
@@ -735,7 +766,13 @@ impl Component for Desk {
             Msg::Fix(f) => {
                 // Asking at once is better than failing first and asking then.
                 match f.steps.iter().find(|s| !s.manual()) {
-                    Some(s) if s.asks_first() => self.consent = Some(f),
+                    Some(s) if s.asks_first() => {
+                        if self.flyout {
+                            // The question stands on the fault's card, which the results of a search would hide.
+                            self.fields.remove(search::FIELD);
+                        }
+                        self.consent = Some(f);
+                    }
                     _ => self.run(screens::fault_key(&f), Command::FixFault { rule: f.rule, device: f.device, approved: vec![] }, cx),
                 }
             }

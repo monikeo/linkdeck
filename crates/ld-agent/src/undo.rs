@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Works out, before a command runs, the command that takes it back.
 
+use crate::services::own_rule;
 use crate::shared::Shared;
 use ld_core::bluetooth::QualityChoice;
 use ld_core::command::{BlockTarget, Command};
@@ -11,6 +12,11 @@ use ld_win::system::now;
 pub fn way_back(s: &Shared, state: &State, command: &Command) -> Option<Command> {
     let rule = |t: &BlockTarget| s.store().find_rule(t).ok().flatten();
     match command {
+        // LinkDeck's own two rules come back with their setting. They name no program and no address.
+        Command::Unblock { target, seconds: None } if own_rule(target).is_some() => {
+            rule(target)?;
+            Some(Command::SettingsSet { key: own_rule(target)?.into(), value: "on".into() })
+        }
         Command::WifiPriority { name, .. } => {
             let (w, i) = s.wifi().ok()?;
             let position = w.saved(&i.guid).ok()?.iter().position(|n| n.eq_ignore_ascii_case(name))? as u32;

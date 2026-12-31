@@ -518,7 +518,7 @@ pub fn follow(window: *mut c_void, least: (i32, i32), tell: impl Fn(Told) + 'sta
         unsafe {
             let own = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).unwrap_or_default();
             let n = GetSystemMetrics(size);
-            if let Ok(icon) = LoadImageW(Some(own.into()), windows::core::PCWSTR(std::ptr::dangling::<u16>()), IMAGE_ICON, n, n, LR_SHARED) {
+            if let Ok(icon) = LoadImageW(Some(own.into()), windows::core::PCWSTR(std::ptr::without_provenance(1)), IMAGE_ICON, n, n, LR_SHARED) {
                 SendMessageW(HWND(window), WM_SETICON, Some(WPARAM(which as usize)), Some(LPARAM(icon.0 as isize)));
             }
         }

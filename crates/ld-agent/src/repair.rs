@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 /// The facts that cost next to nothing. They run after each change, never on a timer.
 pub fn quick_facts(s: &Shared, state: &State, drops: (u32, u32)) -> Facts {
     let primary = net::primary();
-    let interfaces = s.wlan.as_ref().and_then(|w| w.interfaces().ok());
+    let interfaces = s.wlan().map(|x| x.1);
     let service = ld_win::service::status("WlanSvc");
     let rows = wifi::read(s);
     let on_2ghz = rows.iter().any(|d| matches!(d.detail, Detail::Wifi { band: Some(Band::G2), .. }));

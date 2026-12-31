@@ -96,8 +96,31 @@ Where the program differs from the design document, or fills a gap in it. One sh
 53. **The window comes back once, on the first page,** and says why, because the page that was open may be the reason.
 54. **A crash in LinkDeck's own code writes no memory dump.** Windows held the program for four to five seconds while writing it, and the next one had to wait. Now the new window is there after about 0.6 seconds. Faults outside LinkDeck's code still get a dump.
 
+## Choosing what to block
+
+55. **Every kind of blocking has its own switch, and all of them are off at first.** Ads, adult sites, scam sites, safe search, the YouTube limit, ways around, pages without encryption and criminal networks do not depend on each other. A choice that needs website blocking turns it on, because alone it would do nothing. The person's own exceptions beat every list.
+56. **All lists come from HaGeZi, and the riskier ones are left out.** They are GPL-3.0 like LinkDeck, they come in one format, and they are updated daily. For ads there are Light, Normal and Strong (HaGeZi's Pro). By HaGeZi's own description, the two larger lists break more sites. None of 105 everyday sites was on the lists for Normal or Strong on 1 January 2027.
+57. **Each list is a list of its own.** One big list would be faster to search, but then nobody could say which list refused a site, or drop one without loading the others again. With 769,673 names, a refused lookup takes 0.09 ms.
+58. **"Blocked lately" holds 50 names, in memory only.** A site often fails because of another name that nobody sees, so LinkDeck shows what it refused, with an Allow button. A name on the adult list is never noted, not even when another list refused it first. What somebody tried to open there is nobody's business.
+59. **Safe search works through the search engine's own second address.** Google, Bing, DuckDuckGo and YouTube each have a server that always leaves adult results out. The guard hands out its address under the usual name, and the certificate still fits. YouTube's own check page confirmed both limits. Search engines without such an address are refused.
+60. **The rule about pages without encryption is a Windows filter for browsers only.** Windows checks certificates and fetches updates over HTTP, so a rule for every program would do harm. The broker accepts only a fixed list of browser names for it, and asks no extra question. The rule covers public addresses, so a router or a printer at home still opens. It rests on a network with a sign-in page, and it stays active with a VPN.
+
+## After a review of the whole program
+
+61. **A blocked program or address is blocked in both directions.** The filters covered only connections that this PC starts. A blocked program could still take one that came from outside. Each such rule now has a second pair of filters for incoming connections. The rule about pages without encryption needs none, because browsers only connect outwards. Rules for addresses from version 0.1.0 get the other direction at the next start. For a program, LinkDeck's helper service would ask you again, so that rule is completed when you block the program once more.
+62. **A rule can have any number of filters, and all of them are on record.** Version 2 of the history file keeps them in one column. While LinkDeck replaces one of its own two rules, the old and the new filters are both on record. So whatever fails in between, nothing stays in Windows that nobody could remove.
+63. **The earlier name servers come back before the guard stops,** not after it. In the old order a failure in between left Windows asking a server that no longer answered.
+64. **Unblocking takes back your own rule and nothing else.** If a public list still refuses the name, LinkDeck says which one, and a second "Allow" adds the exception. The other way round, blocking a name takes it off the list of sites that are always allowed. A rule that ends by itself, or a block that is undone, never adds an exception either.
+65. **The line to Windows' Wi-Fi service is opened again when it breaks.** Windows forgets every line when that service restarts. LinkDeck then showed no Wi-Fi adapter until its own next start.
+66. **The window starts with normal priority.** Windows gives a new program the priority of the one that starts it, and the agent runs at the lowest while nobody looks. On a busy PC the window had to wait behind everything else.
+67. **"Delete my history" keeps what you chose for a device,** such as "never connect". That is a setting, and the device would otherwise connect by itself again.
+68. **The first day of counting brings no notices about new programs.** It used to be the first hour, or only two minutes when counting began just before the full hour. Then every usual program was reported as new.
+69. **The agent waits in the guard, not in a loop.** With criminal networks blocked and traffic not counted, the guard answered at once with nothing, and the agent asked again at once, without end. Now the guard keeps the question until there is something to say.
+
 ## Not built yet
 
+- Exceptions for single sites in the rule about pages without encryption. Until then, "Pause all blocking" lifts it for ten minutes.
+- A password for the blocking switches. It would need a second Windows account to mean anything.
 - Automation rules, showing a saved Wi-Fi password after Windows Hello, sound routing per app, and the active Bluetooth codec. The design plans them for later or as experiments.
 
 - The MSIX package, the signed release and the Store version. They need a certificate and accounts.

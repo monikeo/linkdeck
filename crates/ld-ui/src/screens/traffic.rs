@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::desk::What;
-use ld_core::blocklist::ListSize;
+use ld_core::blocklist::{AdsLevel, ListSize, Refused, Topic, YouTube};
 use ld_core::command::{BlockTarget, Connection, GuardStatus, Reply, Rule};
 use ld_core::rules::RuleId;
 use ld_core::text::{human_bytes, human_rates};
@@ -13,7 +13,12 @@ use ld_win::system::local_text_inside;
 const APP: &str = "\u{ECAA}";
 const SITE: &str = "\u{E774}";
 // The lists change every day, so the sizes are rough.
-const LISTS: [(ListSize, &str, &str); 4] = [(ListSize::Off, "Off", "off"), (ListSize::Mini, "Small, over 100,000 sites", "mini"), (ListSize::Medium, "Medium, over 200,000 sites", "medium"), (ListSize::Full, "Full, over 500,000 sites", "full")];
+const THREATS: [(ListSize, &str, &str); 4] = [(ListSize::Off, "Off", "off"), (ListSize::Mini, "Small, over 100,000 sites", "mini"), (ListSize::Medium, "Medium, over 200,000 sites", "medium"), (ListSize::Full, "Full, over 500,000 sites", "full")];
+const ADS: [(AdsLevel, &str, &str); 4] = [(AdsLevel::Off, "Off", "off"), (AdsLevel::Light, "Light, about 100,000 names", "light"), (AdsLevel::Normal, "Normal, about 200,000 names", "normal"), (AdsLevel::Strong, "Strong, about 240,000 names", "strong")];
+const YOUTUBE: [(YouTube, &str, &str); 3] = [(YouTube::Open, "Everything", "open"), (YouTube::Moderate, "Moderate", "moderate"), (YouTube::Strict, "Strict", "strict")];
+
+/// How many of the names that were refused lately are shown at first.
+const LATELY: usize = 5;
 
 pub fn view(d: &Desk, to: &To) -> Sheet {
     let mut sheet = Sheet { top: vec![tabs(d, to, &["Now", "30 days", "Connections", "Blocked"])], ..Sheet::default() };
@@ -24,7 +29,10 @@ pub fn view(d: &Desk, to: &To) -> Sheet {
             sheet.head = Some(v(button(to, Tone::Plain, "Refresh", "Read the connections again", Msg::Again(What::Connections))));
             sheet.main.push(listed(d, to, What::Connections, "Reading the connections", |r| connections(d, to, r)));
         }
-        _ => blocked(d, to, &mut sheet),
+        _ => {
+            sheet.head = Some(v(button(to, Tone::Plain, "Refresh", "Read what is blocked again", Msg::Again(What::Blocks))));
+            blocked(d, to, &mut sheet);
+        }
     }
     sheet
 }
@@ -36,9 +44,18 @@ fn guard(d: &Desk) -> Option<&GuardStatus> {
     }
 }
 
+/// Each target has a key of its own, because the question about one may still be open when the next is chosen.
+fn block_key(target: &BlockTarget) -> String {
+    let (BlockTarget::App(t) | BlockTarget::Address(t) | BlockTarget::Site(t)) = target;
+    format!("block:{t}")
+}
+
+fn blocking(target: BlockTarget) -> Msg {
+    Msg::Do(block_key(&target), Command::Block { target, seconds: None })
+}
+
 fn block(d: &Desk, to: &To, name: &str, target: BlockTarget) -> View {
-    let (BlockTarget::App(t) | BlockTarget::Address(t) | BlockTarget::Site(t)) = &target;
-    act(d, to, Tone::Plain, "Block", &format!("Block {name}"), &format!("block:{t}"), Command::Block { target: target.clone(), seconds: None })
+    acting(d, to, Tone::Plain, "Block", &format!("Block {name}"), &block_key(&target), blocking(target))
 }
 
 /// Counting per program needs the guard, and it is off until the user wants it.
@@ -122,13 +139,13 @@ fn connections(d: &Desk, to: &To, r: &Reply) -> View {
         let address = c.remote.rsplit_once(':').map_or(c.remote.as_str(), |(a, _)| a).trim_matches(['[', ']']).to_string();
         let mut entries = vec![("Copy the address", Msg::Copy(c.remote.clone(), "The address is on the clipboard."))];
         if c.program.contains('\\') {
-            entries.push(("Block this program", Msg::Do("block".into(), Command::Block { target: BlockTarget::App(c.program.clone()), seconds: None })));
+            entries.push(("Block this program", blocking(BlockTarget::App(c.program.clone()))));
         }
         if let Some(site) = &c.site {
-            entries.push(("Block this website", Msg::Do("block".into(), Command::Block { target: BlockTarget::Site(site.clone()), seconds: None })));
+            entries.push(("Block this website", blocking(BlockTarget::Site(site.clone()))));
         }
         if !address.is_empty() && address != "*" {
-            entries.push(("Block this address", Msg::Do("block".into(), Command::Block { target: BlockTarget::Address(address), seconds: None })));
+            entries.push(("Block this address", blocking(BlockTarget::Address(address))));
         }
         slim_row(&to, online, contrast, &format!("{} to {place}", short_name(&c.program)), &format!("{}, {}", c.protocol, c.state), &format!("Actions for {} to {place}", short_name(&c.program)), entries)
     });
@@ -137,10 +154,42 @@ fn connections(d: &Desk, to: &To, r: &Reply) -> View {
 
 fn blocked(d: &Desk, to: &To, sheet: &mut Sheet) {
     sheet.main.push(listed(d, to, What::Blocks, "Reading the rules", |r| match r {
-        Reply::Blocks { rules, guard } => rules_view(d, to, rules, guard),
+        Reply::Blocks { rules, guard, recent } => rules_view(d, to, rules, guard, recent),
         _ => v(Border::new()),
     }));
-    sheet.side.push(section("Lists of dangerous places", lists(d, to)));
+    sheet.side.push(section("Websites", websites(d, to)));
+    sheet.side.push(section("Connections", connections_card(d, to)));
+    sheet.side.push(lists(d, to));
+}
+
+fn set(key: &str, value: &str) -> Command {
+    Command::SettingsSet { key: key.into(), value: value.into() }
+}
+
+fn on_off(on: bool) -> &'static str {
+    if on { "on" } else { "off" }
+}
+
+/// The lists that the person chose, and that must be loaded before they do anything.
+fn chosen(d: &Desk) -> Vec<Topic> {
+    let s = &d.state.settings;
+    let all = [(Topic::Threats, s.threat_list != ListSize::Off), (Topic::Ads, s.ads_list != AdsLevel::Off), (Topic::Adult, s.adult_sites), (Topic::Around, s.ways_around)];
+    all.into_iter().filter(|(_, on)| *on && s.websites).map(|(t, _)| t).collect()
+}
+
+/// A chosen list that the guard does not have yet.
+fn missing(d: &Desk, topic: Topic) -> bool {
+    chosen(d).contains(&topic) && guard(d).is_some_and(|g| g.running && g.websites && !g.lists.iter().any(|l| l.0 == topic))
+}
+
+/// A list that is late is tried again by the guard in minutes, not seconds.
+pub fn is_late(d: &Desk) -> bool {
+    guard(d).is_some_and(|g| g.lists_late)
+}
+
+/// Whether the page shows a list that is still on its way.
+pub fn is_fetching(d: &Desk) -> bool {
+    !d.flyout && d.page == Page::Traffic && d.tab == 3 && chosen(d).into_iter().any(|t| missing(d, t))
 }
 
 /// What was typed: an address when it reads like one, a program by its path, and a website otherwise.
@@ -161,7 +210,7 @@ fn target(text: &str) -> Option<BlockTarget> {
     })
 }
 
-fn rules_view(d: &Desk, to: &To, rules: &[Rule], guard: &GuardStatus) -> View {
+fn rules_view(d: &Desk, to: &To, rules: &[Rule], guard: &GuardStatus, recent: &[Refused]) -> View {
     let mut all = vec![];
     if let Some(why) = &guard.aside {
         all.push(empty(d, INFO, "Website blocking steps aside", why, None));
@@ -178,15 +227,21 @@ fn rules_view(d: &Desk, to: &To, rules: &[Rule], guard: &GuardStatus) -> View {
     for r in rules {
         let (glyph, target) = match r.kind.as_str() {
             "program" => (APP, BlockTarget::App(r.target.clone())),
+            // LinkDeck's own rule about pages without encryption goes by its name.
+            "browsers" => (SITE, BlockTarget::App(r.target.clone())),
             "address" => (INFO, BlockTarget::Address(r.target.clone())),
             _ => (SITE, BlockTarget::Site(r.target.clone())),
         };
         let name = short_name(&r.target);
         let until = r.expires_at.map_or("until you allow it".to_string(), |t| format!("until {}", local_text_inside(t)));
-        let kind = r.kind.chars().next().map(|c| c.to_uppercase().collect::<String>() + &r.kind[c.len_utf8()..]).unwrap_or_default();
+        let kind = capital(&r.kind);
         rows.push(row(d, glyph, name, &format!("{kind}, blocked {until}"), vec![act(d, to, Tone::Plain, "Allow", &format!("Allow {name}"), &format!("rule:{}", r.id), Command::Unblock { target, seconds: None })]));
     }
     all.push(section("Your rules", card(rows)));
+    if guard.websites {
+        all.push(section("When a site does not open", trouble(d, to, recent)));
+    }
+    all.extend(allowed(d, to));
     if !rules.is_empty() || guard.websites {
         let pause = match guard.paused_until {
             Some(t) => row(d, "\u{E769}", "Blocking is paused", &format!("It resumes by itself, {}.", local_text_inside(t)), vec![act(d, to, Tone::Plain, "Resume", "Resume blocking", "pause", Command::BlockResume)]),
@@ -199,24 +254,118 @@ fn rules_view(d: &Desk, to: &To, rules: &[Rule], guard: &GuardStatus) -> View {
     v(stack(XL, all))
 }
 
-fn lists(d: &Desk, to: &To) -> View {
+fn capital(text: &str) -> String {
+    text.chars().next().map(|c| c.to_uppercase().collect::<String>() + &text[c.len_utf8()..]).unwrap_or_default()
+}
+
+fn allow(d: &Desk, to: &To, site: &str) -> View {
+    act(d, to, Tone::Plain, "Allow", &format!("Always allow {site}"), &format!("allow:{site}"), Command::Unblock { target: BlockTarget::Site(site.into()), seconds: None })
+}
+
+/// Finds out whether LinkDeck is the reason, and takes one name off the lists.
+fn trouble(d: &Desk, to: &To, recent: &[Refused]) -> View {
+    let check = match target(d.field("site")) {
+        Some(BlockTarget::Site(name)) => Msg::Do(SITE_CHECK.into(), Command::NetLookup { name }),
+        _ => Msg::Nothing,
+    };
+    let ready = !matches!(check, Msg::Nothing);
+    let field = on_enter(to, check.clone(), v(input(d, to, "site", "Website to check", "shop.example")));
+    let go = if ready || d.busy(SITE_CHECK) { acting(d, to, Tone::Plain, "Check", "Check if LinkDeck blocks this website", SITE_CHECK, check) } else { v(button(to, Tone::Plain, "Check", "Check, needs a website first", Msg::Nothing).min_width(88.0).is_enabled(false)) };
+    let mut rows = vec![v(Grid::new().columns([GridLength::STAR, GridLength::Auto]).column_spacing(S).margin(L).children((field, Border::new().grid_column(1).content(go))))];
+    if let Some(Reply::Lookup { name, blocked_by, .. }) = d.shown.get(SITE_CHECK).filter(|_| !d.busy(SITE_CHECK)) {
+        rows.push(match blocked_by {
+            Some(list) => row(d, WARNING, name, &format!("Blocked, because it is on {list}."), vec![allow(d, to, name)]),
+            None => row(d, CHECK, name, "LinkDeck does not block this name. A page often needs other names too, and those would be below.", vec![]),
+        });
+    }
+    let all = d.is_open("lately");
+    for r in recent.iter().take(if all { recent.len() } else { LATELY }) {
+        rows.push(row(d, SITE, &r.site, &format!("{}, {}", capital(r.topic.name()), local_text_inside(r.at)), vec![allow(d, to, &r.site)]));
+    }
+    if recent.len() > LATELY {
+        let (label, spoken) = if all { ("Show fewer", "Show fewer blocked names") } else { ("Show all", "Show all names that were blocked lately") };
+        rows.push(row(d, INFO, &format!("{} names were blocked lately", recent.len()), "Kept in memory only, and never for a site on the adult list.", vec![v(button(to, Tone::Plain, label, spoken, Msg::Details("lately".into())).min_width(88.0))]));
+    } else if recent.is_empty() {
+        rows.push(row(d, INFO, "Nothing was blocked lately", "Names that a list refuses appear here, except those on the adult list.", vec![]));
+    }
+    card(rows)
+}
+
+/// The person's own exceptions, which beat every list.
+fn allowed(d: &Desk, to: &To) -> Option<View> {
+    let sites = &d.state.settings.allow_sites;
+    let rows = sites.iter().map(|site| {
+        let others = sites.iter().filter(|x| *x != site).cloned().collect::<Vec<_>>().join(",");
+        row(d, CHECK, site, "Never blocked, whatever a list says", vec![act(d, to, Tone::Plain, "Remove", &format!("No longer always allow {site}"), &format!("exception:{site}"), set("allow_sites", &others))])
+    });
+    (!sites.is_empty()).then(|| section("Always allowed", card(rows.collect())))
+}
+
+/// What website blocking refuses. Each choice stands for itself, and choosing one turns blocking on.
+fn websites(d: &Desk, to: &To) -> View {
     let s = &d.state.settings;
-    let set = |key: &str, value: &str| Command::SettingsSet { key: key.into(), value: value.into() };
-    let traffic = s.traffic;
-    let websites = toggled(d, "Website blocking", "Refuses the names on your rules and on the list below, for every program. LinkDeck asks for your permission first.", switch(d, to, "Website blocking", s.websites, "websites", move |on| Command::GuardSet { traffic, websites: on }));
-    let chosen = LISTS.iter().position(|(size, ..)| *size == s.threat_list).unwrap_or(0);
-    let labels: Vec<&str> = LISTS.iter().map(|(_, l, _)| *l).collect();
-    let threat = choice_aside(d, "Scam and malware sites", "A larger list catches more, and needs more memory.", pick(d, to, "Size of the list of scam and malware sites", &labels, chosen, "threat_list", move |i| set("threat_list", LISTS[i].2)));
-    let networks = toggled(d, "Networks run by criminals", "Address ranges with no honest use.", switch(d, to, "Block networks run by criminals", s.bad_networks, "bad_networks", move |on| set("bad_networks", if on { "on" } else { "off" })));
+    let (on, traffic) = (s.websites, s.traffic);
+    let choose = move |key: &'static str, value: &str, wanted: bool| {
+        let first = (key.to_string(), set(key, value));
+        // Without website blocking the choice would do nothing.
+        if wanted && !on { Msg::Then(vec![first, ("websites".into(), Command::GuardSet { traffic, websites: true })]) } else { Msg::Do(first.0, first.1) }
+    };
+    let about = |topic: Topic, text: &'static str| match missing(d, topic) {
+        true if is_late(d) => "This list could not be fetched yet. LinkDeck tries again by itself.",
+        true => "LinkDeck is fetching this list. It counts as soon as it is here.",
+        false => text,
+    };
+    let main = if on || !s.uses_lists() { "Refuses what you choose below and your own rules, for every program. LinkDeck asks for your permission first." } else { "Off, so the choices below do nothing right now." };
+    let main = toggled(d, "Website blocking", main, switch(d, to, "Website blocking", on, "websites", move |on| Command::GuardSet { traffic, websites: on }));
+
+    let size = THREATS.iter().position(|x| x.0 == s.threat_list).unwrap_or(0);
+    let threats = picking(d, to, "Size of the list of scam and malware sites", &THREATS.map(|x| x.1), size, "threat_list", move |i| choose("threat_list", THREATS[i].2, i > 0));
+    let level = ADS.iter().position(|x| x.0 == s.ads_list).unwrap_or(0);
+    let ads = picking(d, to, "Strength of the list of ads and trackers", &ADS.map(|x| x.1), level, "ads_list", move |i| choose("ads_list", ADS[i].2, i > 0));
+    let limit = YOUTUBE.iter().position(|x| x.0 == s.youtube).unwrap_or(0);
+    let youtube = picking(d, to, "What YouTube may show", &YOUTUBE.map(|x| x.1), limit, "youtube", move |i| choose("youtube", YOUTUBE[i].2, i > 0));
+    let flip = |name: &str, on: bool, key: &'static str| switching(d, to, name, on, key, move |on| choose(key, on_off(on), on));
+    card(vec![
+        main,
+        choice_aside(d, "Scam and malware sites", about(Topic::Threats, "A larger list catches more, and needs more memory."), threats),
+        choice_aside(d, "Ads and trackers", about(Topic::Ads, "Normal suits most people. Strong breaks a site now and then. Ads inside YouTube stay."), ads),
+        toggled(d, "Adult sites (18+)", about(Topic::Adult, "Refuses over 300,000 adult sites."), flip("Block adult sites", s.adult_sites, "adult_sites")),
+        toggled(d, "Safe search", "Google, Bing and DuckDuckGo leave out adult results. Search engines that cannot do that are refused.", flip("Safe search", s.safe_search, "safe_search")),
+        choice_aside(d, "YouTube", "A limit hides videos that are not for everyone, and all comments.", youtube),
+        toggled(d, "Ways around blocking", about(Topic::Around, "Refuses encrypted name servers, with which a browser would skip these lists."), flip("Block ways around blocking", s.ways_around, "ways_around")),
+    ])
+}
+
+/// What Windows itself refuses, also with a VPN and with LinkDeck closed.
+fn connections_card(d: &Desk, to: &To) -> View {
+    let s = &d.state.settings;
+    let rule = match d.list(What::Blocks) {
+        Some(Ok(Reply::Blocks { rules, .. })) => rules.iter().any(|r| r.kind == "browsers"),
+        _ => true,
+    };
+    let http = if s.http_pages && !rule { "Rests while this network asks you to sign in." } else { "Browsers cannot open http pages from the internet, which others can read and change on the way. Devices at home still open." };
+    let flip = |name: &str, on: bool, key: &'static str| switch(d, to, name, on, key, move |on| set(key, on_off(on)));
+    card(vec![
+        toggled(d, "Pages without encryption (HTTP)", http, flip("Block pages without encryption", s.http_pages, "http_pages")),
+        toggled(d, "Networks run by criminals", "Address ranges with no honest use.", flip("Block networks run by criminals", s.bad_networks, "bad_networks")),
+    ])
+}
+
+fn lists(d: &Desk, to: &To) -> View {
     let loaded = guard(d).filter(|g| g.names_loaded > 0).map_or("The lists are fetched once a day while they are on.".into(), |g| format!("{} names are loaded.", ld_core::text::counted(g.names_loaded)));
     let update = row(d, "\u{E72C}", "Update the lists", &loaded, vec![act(d, to, Tone::Plain, "Update", "Update the lists now", "update", Command::BlockUpdateLists)]);
-    let credit = v(quiet(d, "Sites: HaGeZi Threat Intelligence Feeds, GPL-3.0. Networks: DROP, © The Spamhaus Project.").margin(L));
-    card(vec![websites, threat, networks, update, credit])
+    let credit = v(quiet(d, "Sites: DNS blocklists by HaGeZi, GPL-3.0. Networks: DROP, © The Spamhaus Project.").margin(L));
+    card(vec![update, credit])
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_word_starts_a_sentence() {
+        assert_eq!((capital("ads and trackers").as_str(), capital("").as_str()), ("Ads and trackers", ""));
+    }
 
     #[test]
     fn typed_text_becomes_the_right_rule() {

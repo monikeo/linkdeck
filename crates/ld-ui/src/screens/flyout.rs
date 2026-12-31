@@ -108,9 +108,11 @@ fn results(d: &Desk, to: &To) -> View {
     section("Results", card(rows.collect()))
 }
 
-/// The first fault with its button. The others are one press away.
+/// The first fault with its button, or the one with an open question. The others are one press away.
 fn faults(d: &Desk, to: &To) -> Vec<View> {
-    let mut all: Vec<View> = d.state.faults.first().map(|f| fault_card(d, to, f, true)).into_iter().collect();
+    let asks = |f: &&Finding| d.consent.as_ref().is_some_and(|c| c.rule == f.rule && c.device == f.device);
+    let one = d.state.faults.iter().find(asks).or(d.state.faults.first());
+    let mut all: Vec<View> = one.map(|f| fault_card(d, to, f, true)).into_iter().collect();
     let more = d.state.faults.len().saturating_sub(1);
     if more > 0 {
         let label = if more == 1 { "One more fault".to_string() } else { format!("{more} more faults") };

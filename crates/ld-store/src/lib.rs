@@ -16,7 +16,21 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::path::Path;
 
 const SCHEMA: &str = include_str!("schema.sql");
-const VERSION: i64 = 1;
+const VERSION: i64 = 2;
+/// From version 1 to 2. A driver that comes back after another one gets a new row, and a rule can have any
+/// number of filters.
+const TO_2: &str = "CREATE TABLE driver_change_2 (
+   id INTEGER PRIMARY KEY, device INTEGER NOT NULL REFERENCES device(id) ON DELETE CASCADE,
+   version TEXT NOT NULL, inf TEXT NOT NULL, os_build TEXT NOT NULL, seen_at INTEGER NOT NULL
+ ) STRICT;
+ INSERT INTO driver_change_2 SELECT id, device, version, inf, os_build, seen_at FROM driver_change;
+ DROP TABLE driver_change;
+ ALTER TABLE driver_change_2 RENAME TO driver_change;
+ CREATE INDEX driver_change_time ON driver_change (device, seen_at);
+ ALTER TABLE block_rule ADD COLUMN filters TEXT NOT NULL DEFAULT '';
+ UPDATE block_rule SET filters = trim(coalesce(filter_v4, '') || ' ' || coalesce(filter_v6, ''));
+ ALTER TABLE block_rule DROP COLUMN filter_v4;
+ ALTER TABLE block_rule DROP COLUMN filter_v6;";
 const KEEP_DAYS: i64 = 30;
 const MAX_BYTES: i64 = 50 * 1024 * 1024;
 /// STRICT tables need this version. Windows 10 ships an older one, so releases bring their own.
@@ -28,8 +42,9 @@ const JOURNAL: &str = "WITH v AS (SELECT id, version, os_build, seen_at, lead(se
    FROM v JOIN link_span s ON s.device = ?1 AND s.ended > v.seen_at AND s.started < v.until GROUP BY v.id)
  SELECT version, os_build, hours, drops / hours FROM t WHERE hours >= 10 ORDER BY seen_at DESC";
 
-/// The share of the time since the last driver change that was spent on networks used before it.
-const SAME_NETWORKS: &str = "WITH cut AS (SELECT max(seen_at) AS t FROM driver_change WHERE device = ?1),
+/// The share of the time with driver version ?2, the one in use, that was spent on networks used before it.
+const SAME_NETWORKS: &str = "WITH cut AS (SELECT min(seen_at) AS t FROM driver_change WHERE device = ?1 AND seen_at >
+   coalesce((SELECT max(seen_at) FROM driver_change WHERE device = ?1 AND version <> ?2), -1)),
   old AS (SELECT DISTINCT network FROM link_span, cut WHERE device = ?1 AND started < t AND network <> zeroblob(8)),
   new AS (SELECT network, ended - max(started, t) AS time FROM link_span, cut WHERE device = ?1 AND ended > t)
  SELECT coalesce(sum(time * (network IN (SELECT network FROM old))) * 1.0 / sum(time), 0.0) FROM new";
@@ -51,6 +66,7 @@ pub struct StoredRule {
     pub id: i64,
     pub target: BlockTarget,
     pub filters: Vec<u64>,
+    pub created_at: i64,
     pub expires_at: Option<i64>,
 }
 
@@ -121,6 +137,7 @@ impl Store {
         let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0)).map_err(storage)?;
         match version {
             0 => db.execute_batch(&format!("BEGIN; {SCHEMA} PRAGMA user_version = {VERSION}; COMMIT;")).map_err(storage)?,
+            1 => db.execute_batch(&format!("BEGIN; {TO_2} PRAGMA user_version = {VERSION}; COMMIT;")).map_err(storage)?,
             VERSION => {}
             _ => return Err(LdError::new(Code::Storage, "The history file comes from a newer LinkDeck. Install the latest version.")),
         }
@@ -181,10 +198,11 @@ impl Store {
         self.run("UPDATE device SET policy = ?2 WHERE id = ?1", params![device, n]).map(|_| ())
     }
 
-    /// Notes the driver version in use. Returns true when it was not seen before.
+    /// Notes the driver version in use. Returns true when it is another one than the last time.
     pub fn driver_seen(&self, device: i64, version: &str, inf: &str, os_build: &str, now: i64) -> Result<bool> {
         self.run(
-            "INSERT OR IGNORE INTO driver_change (device, version, inf, os_build, seen_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO driver_change (device, version, inf, os_build, seen_at) SELECT ?1, ?2, ?3, ?4, ?5 WHERE (?2, ?4) IS NOT
+             (SELECT version, os_build FROM driver_change WHERE device = ?1 ORDER BY seen_at DESC, id DESC LIMIT 1)",
             params![device, version, inf, os_build, now],
         )
         .map(|n| n > 0)
@@ -213,18 +231,24 @@ impl Store {
         })
     }
 
-    /// The two latest versions with enough data, for the “worse since a driver change” rule.
+    /// The version in use and the one before it, for the “worse since a driver change” rule. `None` without
+    /// enough hours of both.
     pub fn latest_change(&self, device: i64) -> Result<Option<DriverChange>> {
+        let newest: Option<String> = self
+            .db
+            .query_row("SELECT version FROM driver_change WHERE device = ?1 ORDER BY seen_at DESC, id DESC LIMIT 1", [device], |r| r.get(0))
+            .optional()
+            .map_err(storage)?;
         let rows = self.journal(device)?;
-        let (Some(now), Some(before)) = (rows.first(), rows.get(1)) else { return Ok(None) };
-        let shared: f64 = self.db.query_row(SAME_NETWORKS, [device], |r| r.get(0)).map_err(storage)?;
-        Ok(Some(DriverChange {
-            previous: before.version.clone(),
-            current: now.version.clone(),
-            drops_per_hour_before: before.drops_per_hour,
-            drops_per_hour_now: now.drops_per_hour,
-            same_networks: shared >= 0.7,
-        }))
+        // Another Windows build has a row of its own, although the driver in it can be the same.
+        let same = |rows: &[DriverRow]| rows.iter().take_while(|r| r.version == rows[0].version).count();
+        let Some(current) = newest.filter(|v| rows.first().is_some_and(|r| r.version == *v)) else { return Ok(None) };
+        let (now, older) = rows.split_at(same(&rows));
+        let Some(previous) = older.first().map(|r| r.version.clone()) else { return Ok(None) };
+        let before = &older[..same(older)];
+        let rate = |rows: &[DriverRow]| rows.iter().map(|r| r.hours * r.drops_per_hour).sum::<f64>() / rows.iter().map(|r| r.hours).sum::<f64>();
+        let shared: f64 = self.db.query_row(SAME_NETWORKS, params![device, current], |r| r.get(0)).map_err(storage)?;
+        Ok(Some(DriverChange { drops_per_hour_before: rate(before), drops_per_hour_now: rate(now), same_networks: shared >= 0.7, previous, current }))
     }
 
     // ---- Actions -------------------------------------------------------------------------------
@@ -302,6 +326,11 @@ impl Store {
         self.list("SELECT app FROM known_app", [], |r| r.get(0))
     }
 
+    /// When the first program was seen online. Devices in the network, which are noted here too, do not count.
+    pub fn first_app(&self) -> Result<Option<i64>> {
+        self.db.query_row("SELECT min(first_seen) FROM known_app WHERE app NOT LIKE 'lan:%'", [], |r| r.get(0)).map_err(storage)
+    }
+
     pub fn remember_app(&self, app: &str, now: i64) -> Result<bool> {
         self.run("INSERT OR IGNORE INTO known_app (app, first_seen) VALUES (?1, ?2)", params![app, now]).map(|n| n > 0)
     }
@@ -311,21 +340,23 @@ impl Store {
     /// `install` tells one installation of LinkDeck from the next, see `forget_rules`.
     pub fn add_rule(&self, install: i64, target: &BlockTarget, filters: &[u64], now: i64, expires_at: Option<i64>) -> Result<i64> {
         let (kind, text) = split_target(target);
-        let id = |i: usize| filters.get(i).map(|f| *f as i64);
+        let filters: Vec<String> = filters.iter().map(u64::to_string).collect();
         self.db
             .query_row(
-                "INSERT INTO block_rule (kind, target, filter_v4, filter_v6, origin, created_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?7, ?5, ?6)
-                 ON CONFLICT DO UPDATE SET filter_v4 = excluded.filter_v4, filter_v6 = excluded.filter_v6, origin = excluded.origin, expires_at = excluded.expires_at RETURNING id",
-                params![kind, text, id(0), id(1), now, expires_at, install],
+                "INSERT INTO block_rule (kind, target, filters, origin, created_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT DO UPDATE SET filters = excluded.filters, origin = excluded.origin, created_at = excluded.created_at, expires_at = excluded.expires_at RETURNING id",
+                params![kind, text, filters.join(" "), install, now, expires_at],
                 |r| r.get(0),
             )
             .map_err(storage)
     }
 
     pub fn rules(&self) -> Result<Vec<StoredRule>> {
-        self.list("SELECT id, kind, target, filter_v4, filter_v6, expires_at FROM block_rule ORDER BY id", [], |r| {
-            let filters = [r.get::<_, Option<i64>>(3)?, r.get(4)?].into_iter().flatten().map(|f| f as u64).collect();
-            Ok(StoredRule { id: r.get(0)?, target: join_target(r.get(1)?, r.get(2)?), filters, expires_at: r.get(5)? })
+        // Version 1 kept the numbers signed, so the largest ones came over with a minus.
+        let number = |t: &str| t.parse::<u64>().ok().or_else(|| t.parse::<i64>().ok().map(|n| n as u64));
+        self.list("SELECT id, kind, target, filters, created_at, expires_at FROM block_rule ORDER BY id", [], |r| {
+            let filters = r.get::<_, String>(3)?.split(' ').filter_map(number).collect();
+            Ok(StoredRule { id: r.get(0)?, target: join_target(r.get(1)?, r.get(2)?), filters, created_at: r.get(4)?, expires_at: r.get(5)? })
         })
     }
 
@@ -388,11 +419,13 @@ impl Store {
         self.db.execute_batch("PRAGMA incremental_vacuum; PRAGMA wal_checkpoint(TRUNCATE);").map_err(storage)
     }
 
-    /// “Delete my history”: every record and the salt. Block rules stay, because Windows still enforces them.
+    /// “Delete my history”: every record and the salt. Block rules stay, because Windows still enforces them,
+    /// and so does what the person chose for a device, such as “never connect”.
     pub fn delete_history(&mut self) -> Result<()> {
         self.db
             .execute_batch(
-                "PRAGMA secure_delete = ON; BEGIN; DELETE FROM link_span; DELETE FROM driver_change; DELETE FROM device; DELETE FROM action_log;
+                "PRAGMA secure_delete = ON; BEGIN; DELETE FROM link_span; DELETE FROM driver_change; DELETE FROM device WHERE policy = 0;
+                 UPDATE device SET name = '', last_seen = 0; DELETE FROM action_log;
                  DELETE FROM traffic_hour; DELETE FROM known_app; DELETE FROM net_profile; DELETE FROM secret; COMMIT;
                  PRAGMA incremental_vacuum; PRAGMA wal_checkpoint(TRUNCATE);",
             )
@@ -488,6 +521,65 @@ mod tests {
     }
 
     #[test]
+    fn a_driver_that_comes_back_starts_again() {
+        let s = Store::in_memory().unwrap();
+        let d = wifi(&s);
+        let mut t = T0;
+        for (version, each) in [("1.0", 2 * HOUR), ("2.0", 600), ("1.0", HOUR)] {
+            assert!(s.driver_seen(d, version, "a", "1", t).unwrap(), "{version}");
+            assert!(!s.driver_seen(d, version, "a", "1", t + 1).unwrap());
+            spans(&s, d, t, 12 * HOUR / each, each, 7);
+            t += 12 * HOUR;
+        }
+        let versions: Vec<_> = s.journal(d).unwrap().into_iter().map(|r| r.version).collect();
+        assert_eq!(versions, ["1.0", "2.0", "1.0"]);
+        let c = s.latest_change(d).unwrap().unwrap();
+        assert_eq!((c.previous.as_str(), c.current.as_str()), ("2.0", "1.0"));
+        assert!((c.drops_per_hour_now - 1.0).abs() < 1e-9 && c.drops_per_hour_before > 5.0);
+        s.driver_seen(d, "3.0", "a", "1", t).unwrap();
+        assert!(s.latest_change(d).unwrap().is_none(), "nothing is known about the version in use");
+    }
+
+    #[test]
+    fn a_new_windows_is_not_a_new_driver() {
+        let s = Store::in_memory().unwrap();
+        let d = wifi(&s);
+        let day = 12 * HOUR;
+        s.driver_seen(d, "1.0", "a", "26100", T0).unwrap();
+        spans(&s, d, T0, 12, HOUR, 7);
+        assert!(s.driver_seen(d, "1.0", "a", "26300", T0 + day).unwrap(), "the journal shows it");
+        spans(&s, d, T0 + day, 72, 600, 7);
+        assert_eq!(s.journal(d).unwrap().len(), 2);
+        assert!(s.latest_change(d).unwrap().is_none(), "there is no earlier driver to go back to");
+        s.driver_seen(d, "2.0", "a", "26300", T0 + 2 * day).unwrap();
+        spans(&s, d, T0 + 2 * day, 12, HOUR, 7);
+        let c = s.latest_change(d).unwrap().unwrap();
+        assert!((c.drops_per_hour_before - 3.5).abs() < 1e-9, "both parts of the old version count: {}", c.drops_per_hour_before);
+    }
+
+    #[test]
+    fn version_1_is_brought_up_to_date() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("../tests/schema_1.sql")).unwrap();
+        db.execute_batch(
+            "PRAGMA user_version = 1;
+             INSERT INTO device VALUES (1, 'wifi:1', 0, 'Wi-Fi', 2, 5);
+             INSERT INTO driver_change VALUES (1, 1, '1.0', 'a', '26100', 5), (2, 1, '2.0', 'b', '26100', 9);
+             INSERT INTO block_rule VALUES (4, 0, 'C:\\x.exe', 11, -2, 7, 100, NULL), (5, 2, 'bad.example', NULL, NULL, 7, 101, 200);",
+        )
+        .unwrap();
+        let s = Store::prepare(db).unwrap();
+        let rules = s.rules().unwrap();
+        assert_eq!((rules[0].filters.clone(), rules[0].created_at, rules[0].expires_at), (vec![11, u64::MAX - 1], 100, None));
+        assert_eq!((rules[1].filters.len(), rules[1].expires_at), (0, Some(200)));
+        assert_eq!(s.policy(&DeviceId("wifi:1".into())), Policy::Never);
+        assert!(!s.driver_seen(1, "2.0", "b", "26100", 20).unwrap() && s.driver_seen(1, "1.0", "a", "26100", 21).unwrap());
+        s.add_rule(7, &rules[0].target, &[1, 2, 3, 4], 300, None).unwrap();
+        assert_eq!(s.find_rule(&rules[0].target).unwrap().unwrap().filters, [1, 2, 3, 4]);
+        assert_eq!(s.db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), VERSION);
+    }
+
+    #[test]
     fn a_new_place_is_not_blamed_on_the_driver() {
         let s = Store::in_memory().unwrap();
         let d = wifi(&s);
@@ -511,7 +603,11 @@ mod tests {
         assert_eq!((t[0].app.as_str(), t[0].bytes.sent, t.len()), ("a.exe", 90, 2));
         assert_eq!(s.traffic(T0, 1).unwrap()[0].bytes.sent, 20);
         assert!(s.uploads(T0).unwrap().contains(&("a.exe".into(), 20, 10)));
+        s.remember_app("lan:02:00:5e:00:00:01", T0 - 9).unwrap();
+        assert_eq!(s.first_app().unwrap(), None);
         assert!(s.remember_app("a.exe", T0).unwrap() && !s.remember_app("a.exe", T0).unwrap());
+        s.remember_app("b.exe", T0 + 5).unwrap();
+        assert_eq!(s.first_app().unwrap(), Some(T0));
     }
 
     #[test]
@@ -556,8 +652,11 @@ mod tests {
         assert_eq!(s.profile("aa:bb").unwrap().as_deref(), Some("x"));
         let h = s.network_hash("aa:bb");
         assert_eq!(h, s.network_hash("aa:bb"));
+        s.device(&DeviceId("bt:2".into()), DeviceKind::Bluetooth, "Buds", T0).unwrap();
         s.delete_history().unwrap();
         assert_ne!(h, s.network_hash("aa:bb"));
+        assert_eq!(s.policy(&DeviceId("wifi:1".into())), Policy::Never, "a choice is not history");
+        assert_eq!(s.list("SELECT name FROM device", [], |r| r.get::<_, String>(0)).unwrap(), [""]);
         assert_eq!(s.db.query_row("SELECT count(*) FROM link_span", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
         assert!(s.profile("aa:bb").unwrap().is_none());
     }

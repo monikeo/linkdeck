@@ -244,30 +244,36 @@ impl Listener {
 
     /// Waits for the next caller. `None` when `patience` passed without one.
     pub fn accept(&mut self, patience: Option<Duration>) -> Result<Option<Pipe>> {
-        let handle = match self.next.take() {
-            Some(h) => h,
-            None => self.instance(false)?,
-        };
-        let pipe = Pipe { handle: Arc::new(handle), server: true, timeout: patience };
-        let h = pipe.handle.0;
-        let joined = pipe.transfer(|o| match unsafe { ConnectNamedPipe(h, Some(o)) } {
-            // The caller arrived between creation and this call.
-            Err(e) if e.code() == ERROR_PIPE_CONNECTED.to_hresult() => {
-                // SAFETY: the event belongs to this operation, and nothing else will signal it.
-                unsafe { (*o).Internal = 0; SetEvent((*o).hEvent) }
+        let end = patience.map(|p| Instant::now() + p);
+        loop {
+            let handle = match self.next.take() {
+                Some(h) => h,
+                None => self.instance(false)?,
+            };
+            let pipe = Pipe { handle: Arc::new(handle), server: true, timeout: end.map(|e| e.saturating_duration_since(Instant::now())) };
+            let h = pipe.handle.0;
+            let joined = pipe.transfer(|o| match unsafe { ConnectNamedPipe(h, Some(o)) } {
+                // The caller arrived between creation and this call.
+                Err(e) if e.code() == ERROR_PIPE_CONNECTED.to_hresult() => {
+                    // SAFETY: the event belongs to this operation, and nothing else will signal it.
+                    unsafe { (*o).Internal = 0; SetEvent((*o).hEvent) }
+                }
+                other => other,
+            });
+            match joined {
+                Ok(_) => {
+                    self.next = Some(self.instance(false)?);
+                    return Ok(Some(Pipe { timeout: None, ..pipe }));
+                }
+                Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+                    self.next = Arc::try_unwrap(pipe.handle).ok();
+                    return Ok(None);
+                }
+                // This caller left before its turn. Any program can do that, so it must not end the service. The
+                // new instance exists before the old one goes, so nobody else can take the name in between.
+                Err(e) if matches!(e.raw_os_error().map(|c| c as u32 & 0xFFFF), Some(109 | 232 | 233)) => self.next = Some(self.instance(false)?),
+                Err(e) => return Err(LdError::new(Code::Windows, format!("The pipe stopped working ({e})."))),
             }
-            other => other,
-        });
-        match joined {
-            Ok(_) => {
-                self.next = Some(self.instance(false)?);
-                Ok(Some(Pipe { timeout: None, ..pipe }))
-            }
-            Err(e) if e.kind() == io::ErrorKind::TimedOut => {
-                self.next = Arc::try_unwrap(pipe.handle).ok();
-                Ok(None)
-            }
-            Err(e) => Err(LdError::new(Code::Windows, format!("The pipe stopped working ({e})."))),
         }
     }
 }
@@ -337,6 +343,18 @@ mod tests {
         assert_eq!(&b, b"push");
         drop(c);
         assert_eq!(blocked.join().unwrap(), 0);
+    }
+
+    #[test]
+    fn a_caller_that_leaves_at_once_does_not_stop_the_listener() {
+        let name = format!(r"\\.\pipe\LinkDeck.hasty.{}", std::process::id());
+        let mut l = Listener::bind(&name, Access::ThisLogon).unwrap();
+        for _ in 0..3 {
+            drop(connect(&name, Duration::from_secs(2)).unwrap());
+            assert!(l.accept(Some(Duration::from_millis(50))).unwrap().is_none());
+        }
+        let _c = connect(&name, Duration::from_secs(2)).unwrap();
+        assert!(l.accept(Some(Duration::from_secs(2))).unwrap().is_some());
     }
 
     #[test]

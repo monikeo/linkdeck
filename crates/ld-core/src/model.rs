@@ -266,6 +266,8 @@ pub enum Event {
     Battery { id: DeviceId, percent: u8, at: i64 },
     Removed(DeviceId),
     Radio { kind: RadioKind, state: RadioState },
+    /// For example a Bluetooth stick that was pulled out.
+    RadioGone(RadioKind),
     Hotspot(Hotspot),
     LowLatency(LowLatency),
     /// The full list of current faults, replacing the previous one.
@@ -336,6 +338,7 @@ impl State {
             },
             Event::Removed(id) => self.devices.remove(id).is_some(),
             Event::Radio { kind, state } => self.radios.insert(*kind, *state) != Some(*state),
+            Event::RadioGone(kind) => self.radios.remove(kind).is_some(),
             Event::Hotspot(h) => replace(&mut self.hotspot, h),
             Event::LowLatency(l) => replace(&mut self.low_latency, l),
             Event::Faults(f) => replace(&mut self.faults, f),

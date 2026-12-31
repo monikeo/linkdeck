@@ -172,7 +172,9 @@ mod tests {
     use crate::message::tests::{ask, reply};
     use crate::message::{addresses, question};
     use crate::resolver::Place;
-    use ld_core::blocklist::{ListSize, NameList};
+    use crate::lists::ALL;
+    use ld_core::blocklist::{NameList, YouTube};
+    use ld_ipc::guard::Config;
     use std::sync::mpsc::channel;
 
     /// A name server that knows one address for every name, and answers `big.example` only over TCP.
@@ -210,7 +212,7 @@ mod tests {
     fn started(servers: Vec<SocketAddr>) -> (Server, Arc<Resolver>) {
         let r = Arc::new(Resolver::new(channel().0));
         r.set_place(Place { servers, aside: None });
-        r.set_public(NameList::new(["bad.example"], []), ListSize::Mini, &[]);
+        r.set_list(ALL[0], NameList::new(["bad.example"], []));
         (Server::start(0, r.clone()).unwrap(), r)
     }
 
@@ -268,6 +270,27 @@ mod tests {
             a[a.len() - 7]
         };
         assert_eq!((life("bad.example"), life("good.example")), (10, 60));
+    }
+
+    #[test]
+    fn a_safe_twin_answers_under_the_usual_name() {
+        let (server, r) = started(vec![upstream()]);
+        r.set_extras(&Config { safe_search: true, youtube: YouTube::Strict, ..Default::default() });
+        for name in ["www.google.com", "WWW.YouTube.com"] {
+            let query = ask(9, name, 1);
+            let q = question(&query).unwrap();
+            // The second time, the address comes from memory.
+            for _ in 0..2 {
+                let a = resolved(server.addresses[0], &query);
+                assert!(message::answers(&a, [0, 9], &query, &q));
+                assert_eq!(addresses(&a, &q), ["192.0.2.7".parse::<IpAddr>().unwrap()]);
+                assert_eq!((a[7], a[a.len() - 7]), (2, 60), "the other name and its address, for a minute");
+            }
+        }
+        // During a pause the usual answer comes, and Windows forgets it soon.
+        r.pause(Some((Instant::now() + Duration::from_secs(600), 5)));
+        let a = resolved(server.addresses[0], &ask(9, "www.google.com", 1));
+        assert_eq!((a[7], a[a.len() - 7]), (1, 10));
     }
 
     #[test]

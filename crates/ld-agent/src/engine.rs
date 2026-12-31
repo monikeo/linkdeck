@@ -88,9 +88,11 @@ enum Timer {
     Again(Topic),
     Reconnect { second: bool },
     RadioCheck,
+    LateRadios,
     LowLatencyEnds,
     Expiry,
     Resume,
+    HttpRule,
 }
 
 struct Client {
@@ -150,7 +152,10 @@ struct Engine {
     wifi_was_up: bool,
     /// The network to return to when the cable is pulled.
     parked: Option<String>,
+    when_cabled: WhenCabled,
     asleep: bool,
+    /// The hotspot was on when the PC went to sleep.
+    hotspot_slept: bool,
 }
 
 /// Drops in the last ten minutes, for the radio clash rule.
@@ -192,7 +197,9 @@ pub fn run(s: &Arc<Shared>, rx: Receiver<Msg>) {
         expected_cut: None,
         wifi_was_up: false,
         parked: None,
+        when_cabled: s.settings().when_cabled,
         asleep: false,
+        hotspot_slept: false,
     };
     // The watchers live as long as this function.
     let _watchers = other::watch(s);
@@ -205,6 +212,15 @@ pub fn run(s: &Arc<Shared>, rx: Receiver<Msg>) {
     e.after(Duration::from_secs(60), Timer::Trim);
     services::forget_lost_rules(s);
     services::follow_guard(s);
+    let own = s.clone();
+    system::spawn(move || {
+        services::complete_old_rules(&own);
+        services::remind_guard(&own);
+    });
+    if s.settings().http_pages {
+        // A browser can have come or gone since the last start.
+        e.after(Duration::from_secs(3), Timer::HttpRule);
+    }
 
     loop {
         let next = e.timers.iter().map(|t| t.0).min();
@@ -267,9 +283,16 @@ impl Engine {
                 self.read(Topic::Radios);
                 self.read(Topic::Wifi);
                 self.after(Duration::from_secs(2), Timer::Faults);
+                // Windows connects Wi-Fi again after sleep, also with a cable in.
+                self.cable();
             }
+            Timer::LateRadios => self.read(Topic::Radios),
             Timer::LowLatencyEnds => self.start(None, Command::LowLatency { on: false, seconds: None }),
             Timer::Expiry => self.expiry(),
+            Timer::HttpRule => {
+                let s = self.s.clone();
+                system::spawn(move || services::follow_http(&s));
+            }
             Timer::Resume => {
                 // Blocking resumed by itself, in the broker and in the guard.
                 self.blocking(true, None);
@@ -281,7 +304,20 @@ impl Engine {
         match m {
             Msg::Event(e) => self.apply(e),
             Msg::Tell(what) => self.tell(what),
-            Msg::Changed(t) => self.read(t),
+            Msg::Changed(t) => {
+                // The sign-in page of a hotel or a train often has no encryption, and it must open at once.
+                if t == Topic::Cable && self.state.settings.http_pages {
+                    self.after(Duration::from_millis(300), Timer::HttpRule);
+                }
+                if matches!(t, Topic::Cable | Topic::Wifi) {
+                    network::adapters_changed();
+                }
+                if t == Topic::Radios {
+                    // Windows lists a radio that was just plugged in a moment after it tells about it.
+                    self.after(Duration::from_secs(3), Timer::LateRadios);
+                }
+                self.read(t);
+            }
             Msg::Read(t, changes) => self.finished_reading(t, changes),
             Msg::Wlan(e) => self.wlan(e),
             Msg::Bt(e) => self.bluetooth(e),
@@ -314,12 +350,14 @@ impl Engine {
             Msg::Request { client, request, command } => self.start(Some((client, request)), command),
             Msg::Own(c) => self.start(None, c),
             Msg::Undo { client, id, command } => match command {
+                // Without a rule of the person's own, “Allow” adds an exception. Undoing a block must not.
+                Ok(Command::Unblock { target, seconds: None }) => self.queue(Ask { client, command: Command::BlockEnd { target, only_due: false }, undoes: Some(id) }),
                 Ok(command) => self.queue(Ask { client, command, undoes: Some(id) }),
                 Err(e) => self.answer(client, Err(e)),
             },
             Msg::Expired { due, next } => {
                 for target in due {
-                    self.start(None, Command::Unblock { target, seconds: None });
+                    self.start(None, Command::BlockEnd { target, only_due: true });
                 }
                 if let Some(at) = next {
                     self.after(Duration::from_secs((at - system::now()).max(1) as u64), Timer::Expiry);
@@ -355,11 +393,11 @@ impl Engine {
 
     fn apply(&mut self, e: Event) {
         if self.watched && matches!(e, Event::Location { allowed: true }) && self.state.location_allowed != Some(true) {
-            self.watch_signal(true);
+            self.watch_signal();
         }
         let before = match &e {
             Event::Upsert(d) => self.state.devices.get(&d.id).cloned(),
-            Event::LinkChanged { id, .. } => self.state.devices.get(id).cloned(),
+            Event::LinkChanged { id, .. } | Event::Removed(id) => self.state.devices.get(id).cloned(),
             _ => None,
         };
         let old_faults = if matches!(e, Event::Faults(_)) { self.state.faults.clone() } else { vec![] };
@@ -435,7 +473,7 @@ impl Engine {
         let s = self.s.clone();
         system::spawn(move || other::watch_defaults(&s));
         system::efficiency_mode(!now);
-        self.watch_signal(now);
+        self.watch_signal();
         if now {
             // The last signal may be hours old, and nobody announces a new resolution.
             self.read(Topic::Wifi);
@@ -445,12 +483,9 @@ impl Engine {
         }
     }
 
-    /// Without location access Windows keeps this back. The signal is then read when a window opens.
-    fn watch_signal(&self, on: bool) {
-        match self.s.wlan.as_ref().map(|w| w.watch_signal(on)) {
-            Some(Err(e)) if e.code != Code::NeedsLocation => self.s.log(&format!("signal not watched: {}", e.message)),
-            _ => {}
-        }
+    fn watch_signal(&self) {
+        let s = self.s.clone();
+        system::spawn(move || s.follow_signal());
     }
 
     // ---- Commands ------------------------------------------------------------------------------
@@ -575,7 +610,7 @@ impl Engine {
                 Topic::Bluetooth => vec![Change::List(DeviceKind::Bluetooth, bluetooth::read(&s, &state))],
                 Topic::Usb => vec![Change::List(DeviceKind::Usb, other::read_usb())],
                 Topic::Parts => vec![Change::List(DeviceKind::Other, details::read_parts())],
-                Topic::Radios => other::read_radios(),
+                Topic::Radios => other::read_radios(&s, &state),
                 Topic::Hotspot => vec![Change::Event(Event::Hotspot(ld_win::hotspot::read()))],
                 Topic::Audio => other::sound_changed(&s),
                 Topic::Location => ld_win::features::location_allowed().map(|allowed| Change::Event(Event::Location { allowed })).into_iter().collect(),
@@ -649,6 +684,23 @@ impl Engine {
                 }
                 self.after(Duration::from_secs(5), Timer::Faults);
             }
+            Event::RadioGone(kind) => {
+                if *kind == RadioKind::Bluetooth {
+                    self.read(Topic::Bluetooth);
+                }
+                self.after(Duration::from_secs(5), Timer::Faults);
+            }
+            // A dock takes its network adapter with it, and that is a pulled cable too.
+            Event::Removed(_) if before.is_some_and(|b| b.kind == DeviceKind::Ethernet && b.link == Link::Connected) => {
+                self.cable();
+                self.after(Duration::from_secs(5), Timer::Faults);
+            }
+            // At the start the two lists come one after the other, and only together they say something.
+            Event::Loaded(DeviceKind::Wifi | DeviceKind::Ethernet) => self.cable(),
+            Event::Settings(x) if x.when_cabled != self.when_cabled => {
+                self.when_cabled = x.when_cabled;
+                self.cable();
+            }
             Event::LowLatency(l) => {
                 self.s.menu.lock().unwrap().low_latency = l.on;
                 self.cancel(&Timer::LowLatencyEnds);
@@ -691,7 +743,7 @@ impl Engine {
                 if !up && self.state.loaded.contains(&d.kind) {
                     self.cable_drops.entry(d.id.clone()).or_default().dropped(now);
                 }
-                self.cable(up);
+                self.cable();
             }
             DeviceKind::Wifi if up => self.wifi_was_up = true,
             DeviceKind::Bluetooth => {
@@ -723,23 +775,13 @@ impl Engine {
         }
     }
 
-    /// What Wi-Fi does while a cable is in.
-    fn cable(&mut self, up: bool) {
-        if self.s.careful || self.s.settings().when_cabled != WhenCabled::SwitchOff {
+    /// What Wi-Fi does while a cable is in, and after the last one is pulled.
+    fn cable(&mut self) {
+        if self.s.careful {
             return;
         }
-        let wifi = self.state.devices.values().find(|d| d.kind == DeviceKind::Wifi).cloned();
-        match (up, wifi) {
-            (true, Some(w)) if w.link == Link::Connected => {
-                self.parked = Some(w.name);
-                self.start(None, Command::WifiDisconnect);
-            }
-            (false, _) => {
-                if let Some(name) = self.parked.take() {
-                    self.start(None, Command::WifiConnect { name });
-                }
-            }
-            _ => {}
+        if let Some(c) = wifi_beside_cable(&self.state, self.when_cabled, &mut self.parked) {
+            self.start(None, c);
         }
     }
 
@@ -773,8 +815,11 @@ impl Engine {
                 self.after(Duration::from_secs(2), Timer::Faults);
             }
             WlanEvent::AdapterChanged => {
+                let s = self.s.clone();
+                system::spawn(move || s.learn_caps());
                 self.read(Topic::Wifi);
                 self.read(Topic::Radios);
+                self.after(Duration::from_secs(3), Timer::LateRadios);
             }
             WlanEvent::ScanDone => self.tell(Subject::Networks),
             WlanEvent::ScanFailed => {}
@@ -817,6 +862,9 @@ impl Engine {
         self.asleep = !awake;
         self.expected_cut = Some(Instant::now());
         if !awake {
+            // Windows switches the hotspot off for the sleep, so the state says little afterwards, and also
+            // little when the PC goes back to sleep at once.
+            self.hotspot_slept |= self.state.hotspot.on;
             // Hours of sleep are not hours of Wi-Fi.
             let s = self.s.clone();
             return system::spawn(move || wifi::close_journal(&s));
@@ -852,7 +900,10 @@ impl Engine {
                 }
             }
         }
-        if !second && self.s.settings().hotspot_always_on && self.state.hotspot.on {
+        // Right after waking up the connection to share can still be missing, so there is a second try.
+        let slept = self.hotspot_slept;
+        self.hotspot_slept &= !second;
+        if slept && self.s.settings().hotspot_always_on {
             let s = self.s.clone();
             system::spawn(move || {
                 if !ld_win::hotspot::read().on {
@@ -869,13 +920,15 @@ impl Engine {
         // The database can be busy with a longer question, and this thread never waits.
         system::spawn(move || {
             let now = system::now();
-            let Ok(rules) = s.store().rules() else { return };
-            let (due, later): (Vec<_>, Vec<_>) = rules.into_iter().filter(|r| r.expires_at.is_some()).partition(|r| r.expires_at <= Some(now));
+            let Ok(rules) = s.store().rules() else {
+                return s.post(Msg::Expired { due: vec![], next: Some(now + AGAIN) });
+            };
+            let exceptions: Vec<i64> = s.exceptions.lock().unwrap().iter().map(|e| e.1).collect();
+            let next = next_end(rules.iter().filter_map(|r| r.expires_at).chain(exceptions.iter().copied()), now);
+            let due = rules.into_iter().filter(|r| r.expires_at.is_some_and(|t| t <= now)).map(|r| r.target).collect();
+            s.post(Msg::Expired { due, next });
             // An exception for a while ends when the guard gets the list without it.
-            let ends = s.exceptions.lock().unwrap().iter().map(|e| e.1).min();
-            let next = later.into_iter().filter_map(|r| r.expires_at).chain(ends.filter(|t| *t > now)).min();
-            s.post(Msg::Expired { due: due.into_iter().map(|r| r.target).collect(), next });
-            if ends.is_some_and(|t| t <= now)
+            if exceptions.iter().any(|t| *t <= now)
                 && let Err(e) = services::configure(&s) {
                     s.log(&format!("guard not told: {}", e.message));
                 }
@@ -918,6 +971,28 @@ impl Engine {
     }
 }
 
+/// How long to wait before something that should have ended is ended again, in seconds.
+const AGAIN: i64 = 300;
+
+/// When to look for ended rules again. One that is over now may fail to end, for example while the helper
+/// service cannot start, so it also asks for another look.
+fn next_end(ends: impl Iterator<Item = i64>, now: i64) -> Option<i64> {
+    ends.map(|t| if t > now { t } else { now + AGAIN }).min()
+}
+
+/// What Wi-Fi has to do for the choice “off while a cable is in”. `parked` is the network to return to.
+fn wifi_beside_cable(state: &State, choice: WhenCabled, parked: &mut Option<String>) -> Option<Command> {
+    let on = |k: DeviceKind| state.devices.values().find(|d| d.kind == k && d.link == Link::Connected);
+    let wifi = on(DeviceKind::Wifi).and_then(|d| if let Detail::Wifi { ssid, .. } = &d.detail { Some(ssid.clone()) } else { None });
+    if choice == WhenCabled::SwitchOff && on(DeviceKind::Ethernet).is_some() {
+        *parked = Some(wifi?);
+        return Some(Command::WifiDisconnect);
+    }
+    // Somebody may have chosen another network in the meantime, and that one stays. The same one can also mean
+    // that the cable came out before Wi-Fi was off, and then Wi-Fi goes off in a moment.
+    parked.take().filter(|n| wifi.is_none_or(|w| w == *n)).map(|name| Command::WifiConnect { name })
+}
+
 /// The low-latency part of the state after a change.
 pub fn low_latency_event(on: bool, until: Option<i64>, before_us: Option<u32>, after_us: Option<u32>) -> Event {
     Event::LowLatency(LowLatency { on, until, before_us, after_us })
@@ -926,4 +1001,52 @@ pub fn low_latency_event(on: bool, until: Option<i64>, before_us: Option<u32>, a
 /// A link that was only asked for. It can never hide a confirmed one.
 pub fn requested(id: &DeviceId) -> Event {
     Event::LinkChanged { id: id.clone(), link: Link::Connecting, evidence: Evidence::Requested }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_end_is_never_forgotten() {
+        assert_eq!(next_end([].into_iter(), 1000), None);
+        assert_eq!(next_end([1500, 1200].into_iter(), 1000), Some(1200));
+        assert_eq!(next_end([900, 1200].into_iter(), 1000), Some(1200), "one that is over does not hide the next one");
+        assert_eq!(next_end([900, 9000].into_iter(), 1000), Some(1000 + AGAIN));
+    }
+
+    #[test]
+    fn wifi_makes_room_for_a_cable_and_comes_back() {
+        let device = |id: &str, kind, on| {
+            let mut d = Device::new(id, kind, id);
+            d.link = if on { Link::Connected } else { Link::Disconnected };
+            if kind == DeviceKind::Wifi {
+                d.detail = Detail::Wifi { ssid: "Home ".into(), band: None, channel: 0, rssi: None, quality: 0, tx_mbps: 0, rx_mbps: 0, low_latency: false };
+            }
+            Event::Upsert(d)
+        };
+        let (mut s, mut parked) = (State::default(), None);
+        let off = WhenCabled::SwitchOff;
+        s.apply(&device("eth:1", DeviceKind::Ethernet, true));
+        assert_eq!(wifi_beside_cable(&s, off, &mut parked), None, "nothing is known about Wi-Fi yet");
+        s.apply(&device("wifi:1", DeviceKind::Wifi, true));
+        assert_eq!(wifi_beside_cable(&s, WhenCabled::StepBack, &mut parked), None);
+        assert_eq!(wifi_beside_cable(&s, off, &mut parked), Some(Command::WifiDisconnect));
+        s.apply(&device("wifi:1", DeviceKind::Wifi, false));
+        assert_eq!(wifi_beside_cable(&s, off, &mut parked), None);
+        s.apply(&device("eth:2", DeviceKind::Ethernet, true));
+        s.apply(&Event::Removed(DeviceId("eth:1".into())));
+        assert_eq!(wifi_beside_cable(&s, off, &mut parked), None, "another cable is still in");
+        s.apply(&Event::Removed(DeviceId("eth:2".into())));
+        assert_eq!(wifi_beside_cable(&s, off, &mut parked), Some(Command::WifiConnect { name: "Home ".into() }));
+        assert_eq!(wifi_beside_cable(&s, off, &mut parked), None, "once");
+        // A cable that comes out again before Wi-Fi is off.
+        s.apply(&device("wifi:1", DeviceKind::Wifi, true));
+        s.apply(&device("eth:1", DeviceKind::Ethernet, true));
+        assert_eq!(wifi_beside_cable(&s, off, &mut parked), Some(Command::WifiDisconnect));
+        s.apply(&device("eth:1", DeviceKind::Ethernet, false));
+        assert_eq!(wifi_beside_cable(&s, off, &mut parked), Some(Command::WifiConnect { name: "Home ".into() }));
+        parked = Some("Work".into());
+        assert_eq!(wifi_beside_cable(&s, off, &mut parked), None, "somebody chose another network");
+    }
 }

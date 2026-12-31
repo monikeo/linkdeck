@@ -14,6 +14,7 @@ use windows::Win32::Devices::Properties::*;
 use windows::Win32::Devices::Usb::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Storage::FileSystem::*;
+use windows::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SetThreadErrorMode, THREAD_ERROR_MODE};
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Ioctl::*;
 use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_BINARY, RegGetValueW};
@@ -138,11 +139,23 @@ fn drive(number: u32) -> Facts {
         let root = HSTRING::from(format!(r"{letter}:\"));
         let (mut label, mut system, mut free, mut whole) = ([0u16; 261], [0u16; 32], 0u64, 0u64);
         // SAFETY: each buffer's length is passed with it.
-        let known = unsafe { GetVolumeInformationW(&root, Some(&mut label), None, None, None, Some(&mut system)).is_ok() && GetDiskFreeSpaceExW(&root, None, Some(&mut whole), Some(&mut free)).is_ok() };
+        let known = quietly(|| unsafe { GetVolumeInformationW(&root, Some(&mut label), None, None, None, Some(&mut system)).is_ok() && GetDiskFreeSpaceExW(&root, None, Some(&mut whole), Some(&mut free)).is_ok() });
         let text = if known { ld_core::text::join([from_wide(&label), from_wide(&system), format!("{} free of {}", human_bytes(free), human_bytes(whole))]) } else { "Locked or not formatted".into() };
         f.add(&format!("Drive {letter}:"), text);
     }
     f
+}
+
+/// Without this, Windows can show a message about an empty card reader and wait for somebody to answer it.
+fn quietly<T>(ask: impl FnOnce() -> T) -> T {
+    let mut before = THREAD_ERROR_MODE(0);
+    // SAFETY: changes only this thread, and puts the old value back.
+    unsafe {
+        let _ = SetThreadErrorMode(SEM_FAILCRITICALERRORS, Some(&mut before));
+        let answer = ask();
+        let _ = SetThreadErrorMode(before, None);
+        answer
+    }
 }
 
 // ---- Displays ----------------------------------------------------------------------------------
@@ -196,23 +209,28 @@ fn instance_in(path: &str) -> String {
     path.rsplit_once('#').map_or(path, |p| p.0).replace('#', r"\")
 }
 
-/// The displays in use now, wireless ones included.
-pub fn displays() -> Vec<Display> {
+fn active() -> Option<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>)> {
     let (mut paths, mut modes) = (0, 0);
-    // SAFETY: the two calls agree on the sizes. When a display comes or goes in between, the second one fails.
-    let (paths, modes) = unsafe {
+    // SAFETY: the first call gives the sizes for the second, which fails when they no longer fit.
+    unsafe {
         if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut paths, &mut modes).0 != 0 {
-            return vec![];
+            return None;
         }
         let mut p = vec![DISPLAYCONFIG_PATH_INFO::default(); paths as usize];
         let mut m = vec![DISPLAYCONFIG_MODE_INFO::default(); modes as usize];
         if QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &mut paths, p.as_mut_ptr(), &mut modes, m.as_mut_ptr(), None).0 != 0 {
-            return vec![];
+            return None;
         }
         p.truncate(paths as usize);
         m.truncate(modes as usize);
-        (p, m)
-    };
+        Some((p, m))
+    }
+}
+
+/// The displays in use now, wireless ones included.
+pub fn displays() -> Vec<Display> {
+    // When a display comes or goes between the two calls, the second one fails, so there are more tries.
+    let Some((paths, modes)) = (0..3).find_map(|_| active()) else { return vec![] };
     paths
         .iter()
         .filter_map(|p| {

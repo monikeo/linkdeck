@@ -8,7 +8,6 @@ mod resolver;
 mod server;
 mod traffic;
 
-use ld_core::blocklist::{ListSize, NameList};
 use ld_core::command::GuardStatus;
 use ld_core::rules::Reach;
 use ld_core::traffic::Seen;
@@ -22,9 +21,10 @@ use ld_win::pipe::{self, Pipe};
 use ld_win::process::NameCache;
 use ld_win::system::now;
 use ld_win::{http, netcfg, service};
-use lists::Lists;
+use lists::{Lists, wanted};
 use resolver::{Place, Resolver};
 use server::Server;
+use std::io::Write;
 use std::net::{IpAddr, SocketAddr, SocketAddrV6};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -66,7 +66,7 @@ struct Running {
 impl Guard {
     /// Starts with the settings from last time, so blocking works before anyone signs in.
     pub fn start(folder: &Path, port: u16) -> Result<Arc<Self>> {
-        let config: Config = std::fs::read_to_string(folder.join(FILE)).ok().and_then(|t| toml::from_str(&t).ok()).unwrap_or_default();
+        let config = saved(folder, port == PORT && netcfg::sent_here())?;
         let ((look, looks), (wake_lists, wakes)) = (channel(), channel());
         let this = Arc::new(Self {
             folder: folder.into(),
@@ -89,16 +89,18 @@ impl Guard {
                 .spawn(move || job.0(&guard, job.1))
                 .map_err(|e| LdError::new(Code::Windows, format!("The guard could not start ({e}).")))?;
         }
-        this.apply(config)?;
+        this.apply(config, false)?;
         Ok(this)
     }
 
-    /// Makes the guard do what `new` says. Also saves it, once it works.
-    fn apply(&self, new: Config) -> Result<()> {
+    /// Makes the guard do what `new` says, and with `keep` also saves it, once it works.
+    fn apply(&self, new: Config, keep: bool) -> Result<()> {
         new.check()?;
         let mut current = self.config.lock().unwrap();
         self.names.set_own(&new.block, &new.allow);
+        self.names.set_extras(&new);
         self.names.set_name_server(&new.name_server)?;
+        self.names.expect(&wanted(&new));
         self.names.forget_answers();
 
         let mut server = self.server.lock().unwrap();
@@ -119,6 +121,7 @@ impl Guard {
             (false, true) => {
                 *server = None;
                 self.names.forget_sites();
+                self.names.forget_refused();
                 self.names.pause(None);
             }
             _ => {}
@@ -150,13 +153,24 @@ impl Guard {
         drop(trace);
 
         if *current != new {
-            let text = toml::to_string(&new).unwrap_or_default();
-            let saved = std::fs::create_dir_all(&self.folder).and_then(|()| std::fs::write(self.folder.join(FILE), text));
-            saved.map_err(|e| LdError::new(Code::Storage, format!("The guard could not save its settings ({e}).")))?;
+            if keep {
+                self.save(&new).map_err(|e| LdError::new(Code::Storage, format!("The guard could not save its settings ({e}).")))?;
+            }
             *current = new;
             let _ = self.wake_lists.send(());
         }
         Ok(())
+    }
+
+    /// Writes next to the old file and then swaps, so a power cut leaves one whole file.
+    fn save(&self, c: &Config) -> std::io::Result<()> {
+        let (new, text) = (self.folder.join("guard.new"), toml::to_string(c).map_err(std::io::Error::other)?);
+        std::fs::create_dir_all(&self.folder)?;
+        let mut f = std::fs::File::create(&new)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(new, self.folder.join(FILE))
     }
 
     /// Looks at the network again after a change, once the change has settled.
@@ -182,7 +196,7 @@ impl Guard {
             return vec![];
         }
         let ours = |a: &Adapter| a.up && matches!(a.kind, AdapterKind::Wifi | AdapterKind::Ethernet);
-        net::adapters().unwrap_or_default().into_iter().filter(|a| ours(a) && !netcfg::asks_this_pc(&a.name_servers)).collect()
+        net::adapters().unwrap_or_default().into_iter().filter(|a| ours(a) && !netcfg::asks_the_guard(&a.name_servers)).collect()
     }
 
     /// Some programs put the network back to automatic, and blocking would then end without a word. The guard
@@ -200,6 +214,9 @@ impl Guard {
 
     /// Why nothing is refused here, in one sentence for the person.
     fn broken(&self) -> Option<String> {
+        if self.port == PORT && !self.names.has_server() && net::primary().is_some() {
+            return Some("This network did not tell LinkDeck which name server it has, so websites do not open. Website blocking cannot work here.".into());
+        }
         let a = self.around().into_iter().next()?;
         Some(
             if netcfg::saved_name_servers(&a.guid).is_none() {
@@ -213,7 +230,7 @@ impl Guard {
         )
     }
 
-    /// Keeps the public list loaded and at most a day old.
+    /// Keeps the public lists loaded and at most a day old.
     fn follow_lists(&self, wake: Receiver<()>) {
         let (mut wait, mut failed) = (None, 0);
         loop {
@@ -224,9 +241,10 @@ impl Guard {
             if woken == Err(RecvTimeoutError::Disconnected) {
                 return;
             }
-            wait = match self.tend_list() {
+            wait = match self.tend_lists() {
                 Ok(next) => {
                     failed = 0;
+                    self.list_missing.store(false, Ordering::SeqCst);
                     next
                 }
                 Err(_) => {
@@ -239,41 +257,59 @@ impl Guard {
     }
 
     /// Loads or updates what is due. Returns when to look again, or `None` when no list is in use.
-    fn tend_list(&self) -> Result<Option<Duration>> {
+    fn tend_lists(&self) -> Result<Option<Duration>> {
         let lists = self.lists.lock().unwrap();
-        let (size, allow) = {
-            let c = self.config.lock().unwrap();
-            (if c.websites { c.threats } else { ListSize::Off }, c.allow.clone())
-        };
-        if self.names.public_size() != size {
-            match lists.load(size) {
-                Some(list) => self.names.set_public(list, size, &allow),
-                // The memory is free again as soon as no list is used.
-                None if size == ListSize::Off => self.names.set_public(NameList::default(), size, &allow),
-                // The list of another size stays in use until the new one is here.
-                None => {}
+        let c = self.config.lock().unwrap().clone();
+        let wanted = wanted(&c);
+        // The memory is free again as soon as a list is not used.
+        self.names.keep_lists(&wanted);
+        // Everything that is on this PC already comes first, because a download can take a while.
+        for source in wanted.iter().filter(|s| !self.names.has_list(s)) {
+            // Without it, a list of another size stays in use until the new one is here.
+            if let Some(list) = lists.load(source) {
+                self.names.set_list(*source, list);
             }
         }
-        if lists.due(size) == Some(Duration::ZERO)
-            && let Some(list) = lists.update(size)?
-        {
-            self.names.set_public(list, size, &allow);
+        self.expect_lists();
+        let mut trouble = None;
+        for source in &wanted {
+            let in_use = self.names.has_list(source);
+            if in_use && !lists.due(source).is_zero() {
+                continue;
+            }
+            match lists.update(source, in_use) {
+                Ok(Some(list)) => self.names.set_list(*source, list),
+                Ok(None) => {}
+                // One list that fails does not keep the others from coming.
+                Err(e) => trouble = Some(e),
+            }
+            self.expect_lists();
         }
-        Ok(lists.due(size).map(|d| d + Duration::from_secs(60)))
+        match trouble {
+            Some(e) => Err(e),
+            None => Ok(wanted.iter().map(|s| lists.due(s) + Duration::from_secs(60)).min()),
+        }
+    }
+
+    /// The settings can have changed during a download, so they are read again.
+    fn expect_lists(&self) {
+        let c = self.config.lock().unwrap();
+        self.names.expect(&wanted(&c));
     }
 
     fn update_lists(&self) -> Result<Answer> {
         let lists = self.lists.lock().unwrap();
         let c = self.config.lock().unwrap().clone();
         let mut note = None;
-        if c.websites && c.threats != ListSize::Off {
-            match lists.update(c.threats) {
-                Ok(Some(list)) => self.names.set_public(list, c.threats, &c.allow),
+        for source in wanted(&c) {
+            match lists.update(&source, self.names.has_list(&source)) {
+                Ok(Some(list)) => self.names.set_list(source, list),
                 Ok(None) => {}
                 // With an old list in use, trouble with the new one is a remark. Without one it is a failure.
-                Err(e) if self.names.names_loaded() > c.block.len() => note = Some(e.message),
+                Err(e) if self.names.has_list(&source) => note = Some(e.message),
                 Err(e) => return Err(e),
             }
+            self.expect_lists();
         }
         let networks = if c.bad_networks { lists.networks()?.len() } else { 0 };
         Ok(Answer::Updated { names: self.names.names_loaded() as u64, networks: networks as u64, note })
@@ -289,6 +325,8 @@ impl Guard {
             traffic: self.trace.lock().unwrap().is_some(),
             websites,
             names_loaded: self.names.names_loaded() as u64,
+            lists: self.names.lists(),
+            lists_late: websites && self.names.list_missing() && self.list_missing.load(Ordering::SeqCst),
             paused_until: self.names.paused_until(),
             aside: self.names.aside().filter(|_| websites),
         }
@@ -343,7 +381,7 @@ impl Guard {
     fn answer(&self, r: Request) -> Response {
         match r {
             Request::Status => Ok(Answer::Status(self.status())),
-            Request::Configure(c) => self.apply(c).map(|()| Answer::Done),
+            Request::Configure(c) => self.apply(c, true).map(|()| Answer::Done),
             Request::Pause { seconds } => {
                 let seconds = seconds.min(86_400);
                 self.names.pause(Some((Instant::now() + Duration::from_secs(seconds), now() + seconds as i64)));
@@ -356,6 +394,7 @@ impl Guard {
             Request::UpdateLists => self.update_lists(),
             Request::BadNetworks => self.lists.lock().unwrap().networks().map(Answer::BadNetworks),
             Request::Check(name) => Ok(Answer::Blocked(self.names.blocked_by(&name))),
+            Request::Recent => Ok(Answer::Recent(self.names.refused())),
             Request::Sites(ips) => Ok(Answer::Sites(self.names.sites(&ips))),
             Request::Rates | Request::Next { .. } => Err(LdError::new(Code::Protocol, "That request belongs to an open connection.")),
         }
@@ -365,7 +404,17 @@ impl Guard {
     pub fn stop(&self) {
         *self.server.lock().unwrap() = None;
         *self.trace.lock().unwrap() = None;
-        self.names.set_public(NameList::default(), ListSize::Off, &[]);
+        self.names.keep_lists(&[]);
+    }
+}
+
+/// The settings from last time. `needed` means that Windows still sends its lookups here. Starting without the
+/// settings would then leave the PC without names, so it counts as a failure, and the old servers come back.
+fn saved(folder: &Path, needed: bool) -> Result<Config> {
+    match std::fs::read_to_string(folder.join(FILE)).map(|t| toml::from_str(&t)) {
+        Ok(Ok(c)) => Ok(c),
+        _ if needed => Err(LdError::new(Code::Storage, "The guard's settings are lost. Website lookups go back to the name servers from before.")),
+        _ => Ok(Config::default()),
     }
 }
 
@@ -445,6 +494,7 @@ fn look_around() -> Place {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ld_core::blocklist::{AdsLevel, ListSize, Topic};
 
     fn folder(name: &str) -> PathBuf {
         let f = std::env::temp_dir().join(format!("linkdeck-guard-{name}-{}", std::process::id()));
@@ -471,6 +521,20 @@ mod tests {
         g.answer(Request::Configure(Config::default())).unwrap();
         assert!(!g.status().websites);
         g.stop();
+        assert!(!f.join("guard.new").exists());
+        std::fs::remove_dir_all(&f).unwrap();
+    }
+
+    #[test]
+    fn lost_settings_are_a_failure_while_windows_asks_here() {
+        let f = folder("lost");
+        assert_eq!(saved(&f, false).unwrap(), Config::default(), "the first start");
+        assert!(saved(&f, true).is_err());
+        std::fs::create_dir_all(&f).unwrap();
+        std::fs::write(f.join(FILE), "websites = tr").unwrap();
+        assert!(saved(&f, true).is_err(), "half a file");
+        std::fs::write(f.join(FILE), toml::to_string(&Config { websites: true, ..Default::default() }).unwrap()).unwrap();
+        assert!(saved(&f, true).unwrap().websites);
         std::fs::remove_dir_all(&f).unwrap();
     }
 
@@ -506,16 +570,48 @@ mod tests {
         let want = |threats| *g.config.lock().unwrap() = Config { websites: true, threats, ..Default::default() };
         put("small");
         want(ListSize::Mini);
-        assert!(g.tend_list().unwrap().is_some());
+        assert!(g.tend_lists().unwrap().is_some());
         want(ListSize::Full);
-        assert!(g.tend_list().is_err(), "offline");
+        assert!(g.tend_lists().is_err(), "offline");
         assert!(g.names.blocked_by("small7.example").is_some(), "the smaller list still protects");
         put("full");
-        g.tend_list().unwrap();
+        g.tend_lists().unwrap();
         assert!(g.names.blocked_by("full7.example").is_some() && g.names.blocked_by("small7.example").is_none());
         want(ListSize::Off);
-        assert_eq!(g.tend_list().unwrap(), None);
+        assert_eq!(g.tend_lists().unwrap(), None);
         assert_eq!(g.names.names_loaded(), 0);
+        g.stop();
+        std::fs::remove_dir_all(&f).unwrap();
+    }
+
+    #[test]
+    fn one_list_that_fails_does_not_stop_the_others() {
+        let f = folder("several");
+        let g = Guard::start(&f, 0).unwrap();
+        // The list of adult sites cannot be reached. The other two can.
+        g.lists.lock().unwrap().fetch = Box::new(|url, _, _| {
+            if url.contains("nsfw") {
+                return Err(LdError::new(Code::Windows, "offline"));
+            }
+            let site = if url.contains("multi") { "ads" } else { "scam" };
+            let body = (0..12_000).map(|i| format!("{site}{i}.example\n")).collect::<String>().into_bytes();
+            Ok(http::Download::New { body, etag: None })
+        });
+        *g.config.lock().unwrap() = Config { websites: true, threats: ListSize::Medium, ads: AdsLevel::Normal, adult: true, ..Default::default() };
+        assert!(g.tend_lists().is_err(), "so it is tried again soon");
+        assert!(g.names.list_missing());
+        assert!(g.names.blocked_by("scam7.example").is_some() && g.names.blocked_by("ads7.example").is_some());
+        assert_eq!(g.status().lists, [(Topic::Threats, 12_000), (Topic::Ads, 12_000)]);
+        g.config.lock().unwrap().adult = false;
+        assert!(g.tend_lists().unwrap().is_some());
+        assert!(!g.names.list_missing());
+
+        // After a restart both come from this PC, without the network.
+        let g = Guard::start(&f, 0).unwrap();
+        g.lists.lock().unwrap().fetch = Box::new(|_, _, _| panic!("nothing is due"));
+        *g.config.lock().unwrap() = Config { websites: true, threats: ListSize::Medium, ads: AdsLevel::Normal, ..Default::default() };
+        assert!(g.tend_lists().unwrap().is_some());
+        assert_eq!(g.names.names_loaded(), 24_000);
         g.stop();
         std::fs::remove_dir_all(&f).unwrap();
     }

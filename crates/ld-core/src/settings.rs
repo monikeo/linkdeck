@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! What the user chose. The agent keeps it in a file, and every window sees it as part of the state.
 
-use crate::blocklist::ListSize;
+use crate::blocklist::{AdsLevel, ListSize, YouTube};
 use crate::bluetooth::QualityChoice;
 use crate::ethernet::WhenCabled;
 use serde::{Deserialize, Serialize};
@@ -31,6 +31,20 @@ pub struct Settings {
     pub websites: bool,
     /// Malware and scam sites: off, mini, medium or full.
     pub threat_list: ListSize,
+    /// Ad servers and trackers: off, light, normal or strong.
+    pub ads_list: AdsLevel,
+    /// Refuses adult sites (18+).
+    pub adult_sites: bool,
+    /// Google, Bing and DuckDuckGo leave adult results out, and search engines that cannot are refused.
+    pub safe_search: bool,
+    /// What YouTube may show: open, moderate or strict.
+    pub youtube: YouTube,
+    /// Refuses encrypted name servers, with which a browser would go around the lists.
+    pub ways_around: bool,
+    /// Browsers may not open pages without encryption (http) from the internet.
+    pub http_pages: bool,
+    /// The browsers that Windows' rule about such pages names now, to notice a new or a removed one.
+    pub http_browsers: Vec<String>,
     /// The published list of address ranges run by criminals.
     pub bad_networks: bool,
     /// Websites that are never blocked, whatever a list says.
@@ -61,6 +75,13 @@ impl Default for Settings {
             traffic: false,
             websites: false,
             threat_list: ListSize::Off,
+            ads_list: AdsLevel::Off,
+            adult_sites: false,
+            safe_search: false,
+            youtube: YouTube::Open,
+            ways_around: false,
+            http_pages: false,
+            http_browsers: vec![],
             bad_networks: false,
             allow_sites: vec![],
             name_server: String::new(),
@@ -76,6 +97,19 @@ impl Settings {
     /// The shortcut in words, or `None` while it is off.
     pub fn shortcut_text(&self) -> Option<String> {
         self.shortcut.then(|| format!("Win + Shift + {}", self.shortcut_key))
+    }
+
+    /// Whether any choice only has an effect while website blocking is on.
+    pub fn uses_lists(&self) -> bool {
+        self.threat_list != ListSize::Off || self.ads_list != AdsLevel::Off || self.adult_sites || self.safe_search || self.youtube != YouTube::Open || self.ways_around
+    }
+
+    /// Switches off everything that blocks something.
+    pub fn block_nothing(&mut self) {
+        (self.threat_list, self.ads_list, self.youtube) = (ListSize::Off, AdsLevel::Off, YouTube::Open);
+        (self.adult_sites, self.safe_search, self.ways_around) = (false, false, false);
+        (self.http_pages, self.bad_networks) = (false, false);
+        self.http_browsers.clear();
     }
 
     /// Refuses values that have the right type and still make no sense.

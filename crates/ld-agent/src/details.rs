@@ -82,8 +82,8 @@ fn of(s: &Shared, state: &State, d: &Device) -> Vec<Facts> {
     let mut all = vec![];
     match d.kind {
         DeviceKind::Wifi => {
-            if let Some(w) = &s.wlan
-                && let Some(i) = w.interfaces().unwrap_or_default().into_iter().find(|i| i.id() == own) {
+            if let Some((w, adapters)) = s.wlan()
+                && let Some(i) = adapters.into_iter().find(|i| i.id() == own) {
                     all.extend(w.facts(&i.guid));
                 }
             all.extend(addresses(own));

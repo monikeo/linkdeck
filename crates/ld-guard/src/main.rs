@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::Receiver;
+use std::time::Duration;
 
 const MAX_CALLERS: usize = 16;
 
@@ -29,8 +30,20 @@ fn serve(stop: Receiver<()>) -> u32 {
     let shared = guard.clone();
     let callers = Arc::new(AtomicUsize::new(0));
     std::thread::spawn(move || {
+        let mut failed = 0;
         loop {
-            let Ok(Some(p)) = listener.accept(None) else { std::process::exit(5) };
+            let p = match listener.accept(None) {
+                Ok(Some(p)) => p,
+                Ok(None) => continue,
+                // Windows waits for answers to its lookups, so one bad moment is no reason to leave.
+                Err(_) if failed < 20 => {
+                    failed += 1;
+                    std::thread::sleep(Duration::from_millis(100));
+                    continue;
+                }
+                Err(_) => std::process::exit(5),
+            };
+            failed = 0;
             // Only the agent from the same folder, with the same signature, may talk to the guard.
             let ours = p.peer().is_ok_and(|x| x.is_ours(&["ld-agent.exe"]) && x.same_publisher());
             if !ours || callers.load(Ordering::SeqCst) >= MAX_CALLERS {

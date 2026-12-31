@@ -314,7 +314,9 @@ fn disk_number(path: &str) -> Option<u32> {
     let mut n = STORAGE_DEVICE_NUMBER::default();
     // SAFETY: the output buffer is the documented struct for this request.
     unsafe { DeviceIoControl(h.0, IOCTL_STORAGE_GET_DEVICE_NUMBER, None, 0, Some((&raw mut n).cast()), size_of_val(&n) as u32, Some(&mut 0), None) }.ok()?;
-    Some(n.DeviceNumber)
+    // Windows counts disks and CD drives apart, so CD drive 0 is not disk 0.
+    const DISK: u32 = 7;
+    (n.DeviceType == DISK).then_some(n.DeviceNumber)
 }
 
 /// The number Windows gives a disk, from its device node.
@@ -340,8 +342,11 @@ pub(crate) fn letters_of(numbers: &[u32]) -> Vec<char> {
     if numbers.is_empty() {
         return vec![];
     }
+    // Asking a network drive whose server is away would take many seconds.
+    const NETWORK: u32 = 4;
+    let local = |l: &char| unsafe { GetDriveTypeW(&HSTRING::from(format!(r"{l}:\"))) } != NETWORK;
     let mask = unsafe { GetLogicalDrives() };
-    (0..26u8).filter(|i| mask & (1 << i) != 0).map(|i| (b'A' + i) as char).filter(|l| disk_number(&format!(r"\\.\{l}:")).is_some_and(|n| numbers.contains(&n))).collect()
+    (0..26u8).filter(|i| mask & (1 << i) != 0).map(|i| (b'A' + i) as char).filter(local).filter(|l| disk_number(&format!(r"\\.\{l}:")).is_some_and(|n| numbers.contains(&n))).collect()
 }
 
 /// A quiet note for a device that could run faster than its port or cable allows.
@@ -476,6 +481,12 @@ impl Watch {
     /// for every write to the sound settings in the registry.
     pub fn sound(on_change: impl Fn() + Send + Sync + 'static) -> Result<Self> {
         Self::classes(&[DEVINTERFACE_AUDIO_RENDER, DEVINTERFACE_AUDIO_CAPTURE], on_change)
+    }
+
+    /// Bluetooth radios, such as a stick in a USB port.
+    pub fn bluetooth(on_change: impl Fn() + Send + Sync + 'static) -> Result<Self> {
+        const RADIO: GUID = GUID::from_u128(0x0850302a_b344_4fda_9be9_90576b8d46f0);
+        Self::classes(&[RADIO], on_change)
     }
 
     /// Displays, cameras and game controllers.

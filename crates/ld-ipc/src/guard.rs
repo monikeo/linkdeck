@@ -2,7 +2,7 @@
 //! Messages between the agent and the guard.
 
 use ld_core::{Code, LdError, Result};
-use ld_core::blocklist::{ListSize, Range, valid_name};
+use ld_core::blocklist::{AdsLevel, ListSize, Range, Refused, YouTube, valid_name};
 use ld_core::command::GuardStatus;
 use ld_core::traffic::Bytes;
 use serde::{Deserialize, Serialize};
@@ -16,6 +16,12 @@ pub struct Config {
     pub traffic: bool,
     pub websites: bool,
     pub threats: ListSize,
+    pub ads: AdsLevel,
+    pub adult: bool,
+    pub safe_search: bool,
+    pub youtube: YouTube,
+    /// Refuse encrypted name servers, with which a browser would go around the lists.
+    pub around: bool,
     pub bad_networks: bool,
     /// The user's own names.
     pub block: Vec<String>,
@@ -68,6 +74,8 @@ pub enum Request {
     BadNetworks,
     /// Which list refuses this name, if any.
     Check(String),
+    /// What the public lists refused lately.
+    Recent,
     /// The site names behind these addresses, from lookups the guard answered since it started.
     Sites(Vec<IpAddr>),
 }
@@ -84,6 +92,7 @@ pub enum Answer {
     Status(GuardStatus),
     BadNetworks(Vec<Range>),
     Blocked(Option<String>),
+    Recent(Vec<Refused>),
     Sites(Vec<(IpAddr, String)>),
     Updated { names: u64, networks: u64, note: Option<String> },
 }

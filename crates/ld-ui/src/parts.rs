@@ -282,6 +282,10 @@ fn unfold(d: &Desk, to: &To, key: &str, name: &str) -> View {
 /// An on/off setting that the agent carries out.
 pub fn switch(d: &Desk, to: &To, name: &str, on: bool, key: &str, command: impl Fn(bool) -> Command + 'static) -> View {
     let key_ = key.to_string();
+    switching(d, to, name, on, key, move |on| Msg::Do(key_.clone(), command(on)))
+}
+
+pub fn switching(d: &Desk, to: &To, name: &str, on: bool, key: &str, change: impl Fn(bool) -> Msg + 'static) -> View {
     // The word stands on the left, as in Windows Settings, so that all switches end at the same edge. The
     // control keeps 12 empty pixels on its right for a word of its own.
     let knob = ToggleSwitch::new()
@@ -292,15 +296,19 @@ pub fn switch(d: &Desk, to: &To, name: &str, on: bool, key: &str, command: impl 
         .min_width(0.0)
         .margin(Thickness::new(0.0, 0.0, -M, 0.0))
         .is_enabled(d.online() && !d.busy(key))
-        .on_toggled(to.callback(move |on| Msg::Do(key_.clone(), command(on))));
+        .on_toggled(to.callback(change));
     v(line(M, vec![v(body(if on { "On" } else { "Off" }).vertical_alignment(VerticalAlignment::Center)), v(knob)]))
 }
 
 /// One of a few fixed answers.
 pub fn pick(d: &Desk, to: &To, name: &str, labels: &[&str], chosen: usize, key: &str, command: impl Fn(usize) -> Command + 'static) -> View {
     let key_ = key.to_string();
+    picking(d, to, name, labels, chosen, key, move |i| Msg::Do(key_.clone(), command(i)))
+}
+
+pub fn picking(d: &Desk, to: &To, name: &str, labels: &[&str], chosen: usize, key: &str, change: impl Fn(usize) -> Msg + 'static) -> View {
     let change = to.callback(move |i: Option<usize>| match i {
-        Some(i) if i != chosen => Msg::Do(key_.clone(), command(i)),
+        Some(i) if i != chosen => change(i),
         _ => Msg::Nothing,
     });
     v(ComboBox::new().items_source(labels.iter().copied()).selected_index(Some(chosen)).automation_name(name).min_width(160.0).is_enabled(d.online() && !d.busy(key)).on_selection_changed(change))
@@ -341,8 +349,16 @@ pub fn tabs(d: &Desk, to: &To, names: &[&str]) -> View {
 
 /// A thin bar for a share of the whole. The number stands beside it, so the bar is only for the eye.
 pub fn share(part: u64, whole: u64) -> View {
-    let percent = if whole == 0 { 0.0 } else { part as f64 * 100.0 / whole as f64 };
-    v(ProgressBar::new().minimum(0.0).maximum(100.0).value(percent).automation_name(format!("{percent:.0}% of all")))
+    gauge(part, whole, &format!("{:.0}% of all", percent(part, whole)))
+}
+
+/// A thin bar for a number beside the largest one, with words for a screen reader.
+pub fn gauge(part: u64, most: u64, spoken: &str) -> View {
+    v(ProgressBar::new().minimum(0.0).maximum(100.0).value(percent(part, most)).automation_name(spoken))
+}
+
+fn percent(part: u64, whole: u64) -> f64 {
+    if whole == 0 { 0.0 } else { part as f64 * 100.0 / whole as f64 }
 }
 
 // ---- States ------------------------------------------------------------------------------------
@@ -365,6 +381,7 @@ pub fn listed(d: &Desk, to: &To, what: What, waiting: &str, show: impl FnOnce(&R
     match d.list(what) {
         Some(Ok(r)) => show(r),
         Some(Err(e)) if d.online() => empty(d, INFO, "This list could not be read", &e.message, Some(v(button(to, Tone::Plain, "Try again", &format!("Try again: {}", waiting.to_lowercase()), Msg::Again(what))))),
+        Some(Err(_)) => empty(d, INFO, "Nothing to show yet", "This list appears as soon as LinkDeck runs again.", None),
         _ => loading(d, waiting),
     }
 }

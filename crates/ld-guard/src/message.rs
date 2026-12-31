@@ -68,10 +68,59 @@ fn head(query: &[u8], end: usize, flags: u8, code: u8, answers: u8, authority: u
 /// “There is no such name.” The record in it tells Windows to remember that for ten seconds only,
 /// so a site the user allows works again almost at once.
 pub fn refuse(query: &[u8], q: &Question) -> Vec<u8> {
-    let mut r = head(query, q.end, 0, 3, 0, 1);
+    ten_seconds(head(query, q.end, 0, 3, 0, 1))
+}
+
+/// “That name exists, but has nothing of this kind.” Also for ten seconds.
+pub fn nothing(query: &[u8], q: &Question) -> Vec<u8> {
+    ten_seconds(head(query, q.end, 0, 0, 0, 1))
+}
+
+fn ten_seconds(mut r: Vec<u8>) -> Vec<u8> {
     r.extend([0, 0, 6, 0, 1, 0, 0, 0, 10, 0, 22, 0, 0]); // root, SOA, IN, 10 s, 22 bytes, two empty names
     for number in [1u32, 3600, 600, 86_400, 10] {
         r.extend(number.to_be_bytes());
+    }
+    r
+}
+
+/// How a name stands in a message. Only for names of our own, which are short and sound.
+fn labels(name: &str) -> Vec<u8> {
+    let mut out: Vec<u8> = name.split('.').flat_map(|l| std::iter::once(l.len() as u8).chain(l.bytes())).collect();
+    out.push(0);
+    out
+}
+
+/// The same question about another name.
+pub fn rename(query: &[u8], q: &Question, name: &str) -> Vec<u8> {
+    let mut m = query[..HEAD].to_vec();
+    m.extend(labels(name));
+    // Kind and class, and whatever the caller added behind the question.
+    m.extend(&query[q.end - 4..]);
+    m
+}
+
+/// “That name is another name for `name`, which has these addresses.” Good for a minute.
+pub fn alias(query: &[u8], q: &Question, name: &str, ips: &[IpAddr]) -> Vec<u8> {
+    let ips = &ips[..ips.len().min(16)];
+    let mut r = head(query, q.end, 0, 0, 1 + ips.len() as u8, 0);
+    let target = labels(name);
+    r.extend([0xC0, HEAD as u8, 0, 5, 0, 1, 0, 0, 0, 60, 0, target.len() as u8]);
+    // The addresses belong to the other name, and point at it.
+    let at = (0xC000 | r.len() as u16).to_be_bytes();
+    r.extend(target);
+    for ip in ips {
+        r.extend(at);
+        match ip {
+            IpAddr::V4(i) => {
+                r.extend([0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
+                r.extend(i.octets());
+            }
+            IpAddr::V6(i) => {
+                r.extend([0, 28, 0, 1, 0, 0, 0, 60, 0, 16]);
+                r.extend(i.octets());
+            }
+        }
     }
     r
 }
@@ -257,6 +306,34 @@ pub mod tests {
     }
 
     #[test]
+    fn one_name_can_stand_for_another() {
+        let mut m = ask(7, "WWW.Google.com", 1);
+        // An EDNS record behind the question goes along.
+        m[11] = 1;
+        m.extend([0, 0, 41, 0x04, 0xD0, 0, 0, 0, 0, 0, 0]);
+        let q = question(&m).unwrap();
+        let other = rename(&m, &q, "safe.example.org");
+        let o = question(&other).unwrap();
+        assert_eq!((o.name.as_str(), o.kind, room(&other, &o)), ("safe.example.org", 1, 1232));
+
+        let ips: [IpAddr; 2] = ["192.0.2.1".parse().unwrap(), "2001:db8::1".parse().unwrap()];
+        let r = alias(&m, &q, "safe.example.org", &ips);
+        assert!(answers(&r, [0, 7], &m, &q));
+        assert_eq!((addresses(&r, &q), lifetime(&r, &q)), (ips.to_vec(), Some(60)));
+        let all = records(&r, &q, 3);
+        assert_eq!(all.iter().map(|x| x.0).collect::<Vec<_>>(), [5, 1, 28]);
+        let (_, at, size) = all[0];
+        assert_eq!(&r[at + 10..at + 10 + size], labels("safe.example.org"));
+        // The name of each address points at the start of that name.
+        assert_eq!(usize::from(word(&r, all[1].1 - 2).unwrap() & 0x3FFF), at + 10);
+        assert_eq!(all[2].1 + 10 + 16, r.len(), "nothing is left over");
+
+        assert!(addresses(&alias(&m, &q, "safe.example.org", &[]), &q).is_empty());
+        let none = nothing(&m, &q);
+        assert!(answers(&none, [0, 7], &m, &q) && none[3] & 0xF == 0 && lifetime(&none, &q).is_none());
+    }
+
+    #[test]
     fn only_the_right_answer_counts() {
         let (m, other) = (ask(1, "a.example", 1), ask(1, "b.example", 1));
         let q = question(&m).unwrap();
@@ -353,6 +430,9 @@ pub mod tests {
             if let Some(q) = question(&m) {
                 assert!(q.name.len() <= 255 && q.end <= m.len());
                 let _ = (room(&m, &q), refuse(&m, &q), healthy(&m, &q), failed(&m, &q), too_long(&m, &q), key(&m, &q));
+                let other = rename(&m, &q, "safe.example");
+                assert_eq!(question(&other).map(|o| (o.name, o.kind)), Some(("safe.example".into(), q.kind)));
+                assert!(answers(&alias(&m, &q, "safe.example", &["192.0.2.1".parse().unwrap()]), [m[0], m[1]], &m, &q));
             }
             // Damaged answers are read against the sound question they claim to answer.
             let q = question(&base).unwrap();

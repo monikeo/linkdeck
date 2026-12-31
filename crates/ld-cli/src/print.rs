@@ -243,7 +243,7 @@ pub fn text(r: &Reply, now: i64) -> String {
         Reply::Lookup { name, blocked_by: Some(rule), .. } => format!("{name} is blocked by LinkDeck: {rule}.\nTo allow it for a while, run: ld allow site {name} --for 10m"),
         Reply::Lookup { name, addresses, micros, .. } => format!("{name}: {} ({})", addresses.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "), ms(*micros)),
         Reply::Neighbours(l) => table(&["ADDRESS", "HARDWARE", "NAME", ""], &l.iter().map(|n| vec![n.address.to_string(), n.mac.clone(), n.name.clone().unwrap_or_default(), if n.new { "new" } else { "" }.into()]).collect::<Vec<_>>()),
-        Reply::Blocks { rules, guard } => {
+        Reply::Blocks { rules, guard, recent } => {
             let mut t = vec![if rules.is_empty() { "No block rules.".into() } else { table(&["TYPE", "BLOCKED", "UNTIL"], &rules.iter().map(|r| vec![r.kind.clone(), r.target.clone(), r.expires_at.map(when).unwrap_or_default()]).collect::<Vec<_>>()) }];
             let yes = |b: bool| if b { "on" } else { "off" };
             t.push(match (guard.installed, guard.running) {
@@ -251,7 +251,12 @@ pub fn text(r: &Reply, now: i64) -> String {
                 (_, false) => "Guard: off".into(),
                 _ => format!("Guard: traffic {}, website blocking {}, {} names loaded", yes(guard.traffic), yes(guard.websites), ld_core::text::counted(guard.names_loaded)),
             });
+            t.extend(guard.lists.iter().map(|(topic, names)| format!("  {}: {} names", topic.name(), ld_core::text::counted(*names))));
+            t.extend(guard.lists_late.then(|| "A list could not be fetched yet. LinkDeck tries again by itself.".into()));
             t.extend(guard.paused_until.map(|u| format!("Paused until {}", ld_win::system::local_text_inside(u))));
+            if !recent.is_empty() {
+                t.push(table(&["REFUSED LATELY", "LIST", "WHEN"], &recent.iter().take(10).map(|r| vec![r.site.clone(), r.topic.name().into(), when(r.at)]).collect::<Vec<_>>()));
+            }
             t.extend(guard.aside.clone());
             t.extend(guard.broken.as_ref().map(|why| format!("Website blocking is not working. {why}\nTo repair it, run: ld fix internet")));
             t.join("\n")

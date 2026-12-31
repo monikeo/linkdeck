@@ -20,6 +20,8 @@ param(
     [switch]$Sheets,
     [string]$Name = '',
     [int]$Settle = 900,
+    # How far down to scroll before the picture, from 0 to 100.
+    [int]$Down = 0,
     [switch]$Tree,
     # Puts the window in front, for a picture with the real backdrop.
     [switch]$Front,
@@ -72,6 +74,13 @@ function Use-Named($root, [string]$name) {
     if ($e.TryGetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern, [ref]$p)) { $p.Select() }
     elseif ($e.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern, [ref]$p)) { $p.Invoke() }
 }
+function Move-Down($root) {
+    $c = New-Object Windows.Automation.PropertyCondition $A::IsScrollPatternAvailableProperty, $true
+    foreach ($e in $root.FindAll($all, $c)) {
+        $p = $e.GetCurrentPattern([Windows.Automation.ScrollPattern]::Pattern)
+        if ($p.Current.VerticallyScrollable) { $p.SetScrollPercent([Windows.Automation.ScrollPattern]::NoScroll, $Down) }
+    }
+}
 function Show-Tree($e, [int]$depth) {
     $c = $e.Current; $line = "{0}{1} `"{2}`"" -f ('  ' * $depth), $c.ControlType.ProgrammaticName.Replace('ControlType.', ''), $c.Name
     if ($c.IsKeyboardFocusable) { $line += ' [tab]' }; if (-not $c.IsEnabled) { $line += ' [off]' }; $line
@@ -103,7 +112,7 @@ try {
         foreach ($b in $Press) { Use-Named $root $b; Start-Sleep -Milliseconds $Between }
         $made = @()
         foreach ($size in $Sizes) {
-            $x, $y = $size -split 'x'; [Shoot]::Place($w, [double]$x, [double]$y); Start-Sleep -Milliseconds $Settle
+            $x, $y = $size -split 'x'; [Shoot]::Place($w, [double]$x, [double]$y); if ($Down) { Start-Sleep -Milliseconds 300; Move-Down $root }; Start-Sleep -Milliseconds $Settle
             $file = "{0}-{1}-{2}.png" -f $page.ToLower().Replace('-', ''), $size, $Theme
             [Shoot]::Save($w, "$Out\$file"); $made += "$Out\$file"
         }

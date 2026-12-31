@@ -16,6 +16,59 @@ pub enum ListSize {
     Full,
 }
 
+/// How much of the public list of ad servers and trackers to use.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AdsLevel {
+    #[default]
+    Off,
+    Light,
+    Normal,
+    Strong,
+}
+
+/// What YouTube may show.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum YouTube {
+    #[default]
+    Open,
+    Moderate,
+    Strict,
+}
+
+/// What a public list is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Topic {
+    Threats,
+    Ads,
+    Adult,
+    /// Search engines that cannot leave adult results out.
+    Search,
+    /// Encrypted name servers, with which a program goes around every list.
+    Around,
+}
+
+impl Topic {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Threats => "scam and malware sites",
+            Self::Ads => "ads and trackers",
+            Self::Adult => "adult sites",
+            Self::Search => "search engines without safe search",
+            Self::Around => "ways around blocking",
+        }
+    }
+}
+
+/// A name that a public list refused a moment ago.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Refused {
+    pub site: String,
+    pub topic: Topic,
+    pub at: i64,
+}
+
 /// Names on the lists, and the user's own exceptions.
 #[derive(Default)]
 pub struct NameList {
@@ -79,21 +132,39 @@ impl NameList {
     /// Checks the name and each parent domain. The user's allow list always wins.
     pub fn is_blocked(&self, name: &str) -> bool {
         let name = normalize(name);
-        let mut rest = name.as_str();
         let mut blocked = false;
-        loop {
-            let h = self.hash(rest);
+        for domain in domains(&name) {
+            let h = self.hash(domain);
             if self.allow.binary_search(&h).is_ok() {
                 return false;
             }
             blocked |= self.block.binary_search(&h).is_ok();
-            match rest.split_once('.') {
-                Some((_, parent)) if parent.contains('.') => rest = parent,
-                _ => return blocked,
-            }
         }
+        blocked
+    }
+
+    /// True when the user allows this name or one of its parent domains.
+    pub fn is_allowed(&self, name: &str) -> bool {
+        domains(&normalize(name)).any(|d| self.allow.binary_search(&self.hash(d)).is_ok())
     }
 }
+
+/// The name itself and each parent domain that still has a dot.
+fn domains(name: &str) -> impl Iterator<Item = &str> {
+    std::iter::successors(Some(name), |n| n.split_once('.').map(|x| x.1).filter(|parent| parent.contains('.')))
+}
+
+/// Every IPv4 address on the internet, as ranges from the first to the last one. Home networks, this PC,
+/// sign-in networks behind a provider (100.64.0.0/10) and group addresses are left out.
+pub const PUBLIC: [(Ipv4Addr, Ipv4Addr); 7] = [
+    (Ipv4Addr::new(1, 0, 0, 0), Ipv4Addr::new(9, 255, 255, 255)),
+    (Ipv4Addr::new(11, 0, 0, 0), Ipv4Addr::new(100, 63, 255, 255)),
+    (Ipv4Addr::new(100, 128, 0, 0), Ipv4Addr::new(126, 255, 255, 255)),
+    (Ipv4Addr::new(128, 0, 0, 0), Ipv4Addr::new(169, 253, 255, 255)),
+    (Ipv4Addr::new(169, 255, 0, 0), Ipv4Addr::new(172, 15, 255, 255)),
+    (Ipv4Addr::new(172, 32, 0, 0), Ipv4Addr::new(192, 167, 255, 255)),
+    (Ipv4Addr::new(192, 169, 0, 0), Ipv4Addr::new(223, 255, 255, 255)),
+];
 
 pub fn normalize(name: &str) -> String {
     name.trim().trim_end_matches('.').to_ascii_lowercase()
@@ -221,6 +292,28 @@ mod tests {
         assert!(!l.is_blocked("shop.test"));
         assert!(!l.is_blocked("example"));
         assert!(!l.is_blocked(""));
+    }
+
+    #[test]
+    fn an_exception_counts_for_everything_below_it() {
+        let l = NameList::new([], ["google.com"]);
+        assert!(l.is_allowed("www.google.com") && l.is_allowed("GOOGLE.com."));
+        assert!(!l.is_allowed("notgoogle.com") && !l.is_allowed("com") && !l.is_allowed(""));
+    }
+
+    #[test]
+    fn the_home_network_is_not_public() {
+        let public = |a: &str| {
+            let a: Ipv4Addr = a.parse().unwrap();
+            PUBLIC.iter().any(|(from, to)| (*from..=*to).contains(&a))
+        };
+        for a in ["1.1.1.1", "8.8.8.8", "93.184.216.34", "100.63.255.255", "100.128.0.0", "172.15.0.1", "172.32.0.1", "192.167.1.1", "192.169.1.1", "223.255.255.255"] {
+            assert!(public(a), "{a}");
+        }
+        for a in ["0.0.0.0", "10.0.0.1", "100.64.0.1", "127.0.0.1", "169.254.1.1", "172.16.0.1", "172.31.255.255", "192.168.1.1", "224.0.0.251", "255.255.255.255"] {
+            assert!(!public(a), "{a}");
+        }
+        assert!(PUBLIC.windows(2).all(|w| w[0].1 < w[1].0), "in order, and none overlaps the next");
     }
 
     #[test]

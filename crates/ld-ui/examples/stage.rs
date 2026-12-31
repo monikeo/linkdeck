@@ -8,7 +8,7 @@
 //! Scenes: `normal`, `many` (50 devices), `faults`, `empty`, `loading`, `off` (radios off), `private` (no
 //! location access), `broken` (every command fails). `beat=N` changes one device N times a second.
 
-use ld_core::blocklist::ListSize;
+use ld_core::blocklist::{AdsLevel, ListSize, Refused, Topic, YouTube};
 use ld_core::command::*;
 use ld_core::hardware::Part;
 use ld_core::model::*;
@@ -223,6 +223,9 @@ fn connections(count: usize) -> Vec<Connection> {
 
 // ---- What it answers ---------------------------------------------------------------------------
 
+/// The name of the rule about pages without encryption.
+const HTTP_PAGES: &str = "Pages without encryption (HTTP)";
+
 fn kind_of(target: &BlockTarget) -> (&'static str, String) {
     match target {
         BlockTarget::App(t) => ("program", t.clone()),
@@ -254,7 +257,16 @@ fn answer(shared: &Shared, c: Command) -> Result<Reply> {
         let text = if reads { "Windows did not answer in time." } else { "Windows refused this step (made up). Restart the PC and try again." };
         return Err(LdError::new(Code::Windows, text));
     }
-    let guard = GuardStatus { installed: true, running: w.state.settings.traffic || w.state.settings.websites, traffic: w.state.settings.traffic, websites: w.state.settings.websites, names_loaded: if w.state.settings.threat_list == ListSize::Off { 0 } else { 423_118 }, paused_until: None, aside: None, broken: None };
+    let x = &w.state.settings;
+    let lists = [
+        (Topic::Threats, x.threat_list != ListSize::Off, 257_402),
+        (Topic::Ads, x.ads_list != AdsLevel::Off, 197_427),
+        (Topic::Adult, x.adult_sites, 311_182),
+        (Topic::Search, x.safe_search, 100),
+        (Topic::Around, x.ways_around, 3_562),
+    ];
+    let lists: Vec<(Topic, u64)> = lists.into_iter().filter(|l| l.1 && x.websites).map(|l| (l.0, l.2)).collect();
+    let guard = GuardStatus { installed: true, running: x.traffic || x.websites, traffic: x.traffic, websites: x.websites, names_loaded: lists.iter().map(|l| l.1).sum(), lists, ..Default::default() };
     let bare = w.scene == "empty";
     match c {
         C::Status => Ok(Reply::State(Box::new(w.state.clone()))),
@@ -375,14 +387,22 @@ fn answer(shared: &Shared, c: Command) -> Result<Reply> {
         }
         C::NetPing { .. } => Ok(Reply::Ping { address: "192.0.2.1".parse().unwrap(), micros: vec![Some(3_100), Some(2_900), None, Some(3_300)], summary: "3 of 4 answers, 3.1 ms on average.".into() }),
         C::NetRoute { .. } => Ok(Reply::Route((1..6).map(|n| Hop { number: n, address: (n != 3).then(|| format!("203.0.113.{n}").parse().unwrap()), micros: (n != 3).then_some(n * 4_000) }).collect())),
-        C::NetLookup { name } => Ok(Reply::Lookup { name, addresses: vec!["203.0.113.7".parse().unwrap(), "2001:db8::7".parse().unwrap()], blocked_by: None, micros: 11_000 }),
+        C::NetLookup { name } => {
+            let blocked_by = (name.starts_with("ads.") && guard.websites && !w.state.settings.allow_sites.contains(&name)).then(|| "the list of ads and trackers (HaGeZi, normal)".to_string());
+            Ok(Reply::Lookup { name, addresses: vec!["203.0.113.7".parse().unwrap(), "2001:db8::7".parse().unwrap()], blocked_by, micros: 11_000 })
+        }
         C::NetPort { host, port } => done(format!("Port {port} on {host} is open.")),
         C::NetDevices => Ok(Reply::Neighbours(vec![
             Neighbour { address: "192.0.2.1".parse().unwrap(), mac: "02-00-5E-10-00-01".into(), name: Some("Router".into()), new: false },
             Neighbour { address: "192.0.2.31".parse().unwrap(), mac: "02-00-5E-10-00-1F".into(), name: Some("Office Printer".into()), new: false },
             Neighbour { address: "192.0.2.44".parse().unwrap(), mac: "02-00-5E-10-00-2C".into(), name: None, new: true },
         ])),
-        C::BlockList => Ok(Reply::Blocks { rules: w.rules.clone(), guard }),
+        C::BlockList => {
+            let names = [("metrics.shop.example", Topic::Ads, 40), ("pixel.social.example", Topic::Ads, 41), ("banner.news.example", Topic::Ads, 300), ("free-prize.example", Topic::Threats, 4_000), ("count.travel.example", Topic::Ads, 4_100), ("stats.game.example", Topic::Ads, 9_000), ("tag.radio.example", Topic::Ads, 9_100)];
+            let all = names.map(|(site, topic, ago)| Refused { site: site.into(), topic, at: ld_win::system::now() - ago });
+            let recent = all.into_iter().filter(|r| guard.lists.iter().any(|l| l.0 == r.topic) && !w.state.settings.allow_sites.contains(&r.site)).collect();
+            Ok(Reply::Blocks { rules: w.rules.clone(), guard, recent })
+        }
         C::Block { target, seconds } => {
             let (kind, target) = kind_of(&target);
             let id = w.rules.iter().map(|r| r.id).max().unwrap_or(0) + 1;
@@ -392,13 +412,21 @@ fn answer(shared: &Shared, c: Command) -> Result<Reply> {
             done(format!("{target} is blocked."))
         }
         C::Unblock { target, .. } => {
-            let (_, target) = kind_of(&target);
+            let (kind, target) = kind_of(&target);
+            let ruled = w.rules.iter().any(|r| r.target == target);
             w.rules.retain(|r| r.target != target);
+            let name = target.clone();
+            w.settings(|s| match kind {
+                "website" if !ruled => s.allow_sites.push(name),
+                "program" if name == HTTP_PAGES => s.http_pages = false,
+                _ => {}
+            });
             w.tell(&ServerMsg::Changed(Subject::Blocking));
             done(format!("{target} is allowed again."))
         }
         C::BlockClear => {
             w.rules.clear();
+            w.settings(ld_core::settings::Settings::block_nothing);
             w.tell(&ServerMsg::Changed(Subject::Blocking));
             done("Every rule is removed.".into())
         }
@@ -423,6 +451,22 @@ fn answer(shared: &Shared, c: Command) -> Result<Reply> {
                 "notices" => s.notices = on,
                 "welcomed" => s.welcomed = on,
                 "bad_networks" => s.bad_networks = on,
+                "http_pages" => s.http_pages = on,
+                "adult_sites" => s.adult_sites = on,
+                "safe_search" => s.safe_search = on,
+                "ways_around" => s.ways_around = on,
+                "allow_sites" => s.allow_sites = list(),
+                "ads_list" => s.ads_list = match value.as_str() {
+                    "light" => AdsLevel::Light,
+                    "normal" => AdsLevel::Normal,
+                    "strong" => AdsLevel::Strong,
+                    _ => AdsLevel::Off,
+                },
+                "youtube" => s.youtube = match value.as_str() {
+                    "moderate" => YouTube::Moderate,
+                    "strict" => YouTube::Strict,
+                    _ => YouTube::Open,
+                },
                 "hotspot_always_on" => s.hotspot_always_on = on,
                 "hotspot_min_battery" => s.hotspot_min_battery = value.parse().unwrap_or(20),
                 "name_server" => s.name_server.clone_from(&value),
@@ -437,6 +481,13 @@ fn answer(shared: &Shared, c: Command) -> Result<Reply> {
                 },
                 _ => {}
             });
+            if key == "http_pages" {
+                w.rules.retain(|r| r.target != HTTP_PAGES);
+                if on {
+                    w.rules.push(Rule { id: 99, kind: "browsers".into(), target: HTTP_PAGES.into(), expires_at: None });
+                }
+            }
+            w.tell(&ServerMsg::Changed(Subject::Blocking));
             done("Saved.".into())
         }
         C::AskLocation => {
@@ -494,6 +545,12 @@ fn main() -> Result<()> {
     if args.iter().any(|a| a == "guard=on") {
         (state.settings.traffic, state.settings.websites, state.settings.threat_list) = (true, true, ListSize::Medium);
     }
+    if args.iter().any(|a| a == "lists=on") {
+        let s = &mut state.settings;
+        (s.ads_list, s.adult_sites, s.safe_search, s.youtube, s.ways_around, s.http_pages) = (AdsLevel::Normal, true, true, YouTube::Moderate, false, true);
+        s.allow_sites = vec!["shop.example".into()];
+    }
+    let http = state.settings.http_pages.then(|| Rule { id: 99, kind: "browsers".into(), target: HTTP_PAGES.into(), expires_at: None });
     let day = 86_400;
     let then = |ago: i64| ld_win::system::now() - ago;
     let row = |id, ago, action: &str, target: &str, ok, can_undo| ActionRow { id, at: then(ago), action: action.into(), target: Some(target.into()), ok, undone: false, can_undo };
@@ -501,7 +558,7 @@ fn main() -> Result<()> {
         scene,
         state,
         clients: vec![],
-        rules: vec![Rule { id: 1, kind: "website".into(), target: "ads.example.net".into(), expires_at: None }, Rule { id: 2, kind: "program".into(), target: r"C:\Games\launcher.exe".into(), expires_at: Some(ld_win::system::now() + 3_600) }],
+        rules: vec![Rule { id: 1, kind: "website".into(), target: "ads.example.net".into(), expires_at: None }, Rule { id: 2, kind: "program".into(), target: r"C:\Games\launcher.exe".into(), expires_at: Some(ld_win::system::now() + 3_600) }].into_iter().chain(http).collect(),
         actions: vec![row(3, 600, "Block", "ads.example.net", true, true), row(2, day, "Restart the adapter", "Wi-Fi 6E adapter", true, false), row(1, 2 * day, "Reconnect", "Pixel Buds", false, false)],
         saved: ["Lakeside", "Lakeside Guest", "Summer House", "Airport Lounge"].map(String::from).to_vec(),
         looks: 0,

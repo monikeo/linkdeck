@@ -5,12 +5,12 @@ use ld_core::crash::{FILE, careful_line, gave_up, line, recent, short_place};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::System::Diagnostics::Debug::{EXCEPTION_POINTERS, SetUnhandledExceptionFilter};
 use windows::Win32::System::EventLog::*;
 use windows::Win32::System::LibraryLoader::*;
-use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentThreadId, TerminateProcess};
 use windows::core::{HSTRING, PCWSTR, h};
 
 const MAX: u64 = 64 * 1024;
@@ -73,9 +73,18 @@ fn module(at: usize) -> Option<(String, usize)> {
 }
 
 fn crashed(place: &str, message: &str) {
-    // A crash while a crash is written down would go round in circles.
-    static BUSY: AtomicBool = AtomicBool::new(false);
-    let Some(w) = WATCHED.get().filter(|_| !BUSY.swap(true, Ordering::SeqCst)) else { return };
+    static BY: AtomicU32 = AtomicU32::new(0);
+    let Some(w) = WATCHED.get() else { return };
+    // SAFETY: only asks for the number of this thread.
+    let me = unsafe { GetCurrentThreadId() };
+    match BY.compare_exchange(0, me, Ordering::SeqCst, Ordering::SeqCst) {
+        Ok(_) => {}
+        // A crash while a crash is written down would go round in circles.
+        Err(by) if by == me => return,
+        // Two threads crashed at once. The first one ends the program, after it wrote everything down and
+        // started a new one. If this one went on now, the program would end before that.
+        Err(_) => return std::thread::sleep(std::time::Duration::from_secs(10)),
+    }
     let now = crate::system::now();
     let text = line(now, w.program, env!("CARGO_PKG_VERSION"), place, message);
     let many = match &w.folder {

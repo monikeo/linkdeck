@@ -201,7 +201,8 @@ pub fn adapters() -> Result<Vec<Adapter>> {
     // SAFETY: Windows links the entries inside `buffer`, which outlives this loop.
     while let Some(a) = unsafe { next.as_ref() } {
         next = a.Next;
-        let index = unsafe { a.Anonymous1.Anonymous.IfIndex };
+        // An adapter without IPv4 has only the second number.
+        let index = Some(unsafe { a.Anonymous1.Anonymous.IfIndex }).filter(|i| *i != 0).unwrap_or(a.Ipv6IfIndex);
         let (received, sent, link_mbps, hardware) = counters(index).unwrap_or_default();
         let description = unsafe { read_pwstr(a.Description) };
         let kind = match a.IfType {

@@ -12,6 +12,8 @@ mod tools;
 mod traffic;
 mod wifi;
 
+pub use traffic::{is_fetching, is_late};
+
 use crate::desk::{Desk, Msg, Page, To};
 use crate::parts::*;
 use ld_core::command::{Command, Reply};
@@ -87,23 +89,26 @@ fn content(d: &Desk, to: &To) -> View {
         all.extend(d.state.faults.iter().filter(|f| f.rule.area() == area).enumerate().map(|(i, f)| fault_card(d, to, f, i == 0)));
     }
     all.extend(sheet.top);
+    let mut below = vec![];
     if d.wide() && !sheet.side.is_empty() {
         let side = Border::new().grid_column(1).content(stack(XL, sheet.side));
-        all.push(v(Grid::new().columns([GridLength::Star(3.0), GridLength::Star(2.0)]).column_spacing(XL).children((stack(XL, sheet.main), side))));
+        below.push(v(Grid::new().columns([GridLength::Star(3.0), GridLength::Star(2.0)]).column_spacing(XL).children((stack(XL, sheet.main), side))));
     } else {
-        all.extend(sheet.main);
-        all.extend(sheet.side);
+        below.extend(sheet.main);
+        below.extend(sheet.side);
     }
     if let Some(address) = d.page.in_windows() {
         let link = button(to, Tone::Quiet, "More in Windows Settings", &format!("Open {} in Windows Settings", d.page.name()), Msg::Web(address));
-        all.push(v(link.horizontal_alignment(HorizontalAlignment::Left).margin(flush(d))));
+        below.push(v(link.horizontal_alignment(HorizontalAlignment::Left).margin(flush(d))));
     }
+    // A tab changes only what is below the tabs. Built anew with it, they would drop the keyboard.
+    all.push(v(Grid::new().keyed_children([keyed(format!("tab{}", d.tab), stack(XL, below))])));
     // One scroll position per screen, so a new screen starts at its top.
     // The border fills the whole width, and the page sits in its middle. Directly inside the scroll viewer the
     // toolkit places a limited page by the width of its content, which is different on every screen.
     let page = Border::new().content(stack(XL, all).max_width(960.0).margin(Thickness::new(edge, L, edge, XL)));
     let page = ScrollViewer::new().horizontal_scroll_bar_visibility(ScrollBarVisibility::Disabled).content(page);
-    let page = Grid::new().keyed_children([keyed(format!("{}{}", d.page.name(), d.tab), page)]);
+    let page = Grid::new().keyed_children([keyed(d.page.name(), page)]);
     // Without a message the list reaches down to the window's edge.
     let bar = Border::new().grid_row(1).margin(if d.said.is_some() { Thickness::xy(edge, S) } else { Thickness::uniform(0.0) }).content(result_bar(d, to));
     v(Grid::new().rows([GridLength::STAR, GridLength::Auto]).children((page, bar)))
@@ -113,6 +118,8 @@ fn content(d: &Desk, to: &To) -> View {
 
 pub const DEVICE: &str = "device:";
 pub const FACTS: &str = "facts:";
+/// The answer to “does LinkDeck block this website?”.
+pub const SITE_CHECK: &str = "site-check";
 
 pub fn device_key(d: &Device) -> String {
     format!("{DEVICE}{}", d.id)

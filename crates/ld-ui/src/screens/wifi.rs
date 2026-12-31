@@ -167,7 +167,7 @@ fn channels(d: &Desk, all: &[Network]) -> View {
             let text = if *n == 1 { "1 access point".into() } else { format!("{n} access points") };
             lines.push(v(Grid::new().columns([GridLength::Pixel(84.0 * d.look.text.min(1.6)), GridLength::STAR, GridLength::Auto]).column_spacing(M).children((
                 quiet(d, format!("Channel {c}")),
-                Border::new().grid_column(1).vertical_alignment(VerticalAlignment::Center).content(share(*n, most)),
+                Border::new().grid_column(1).vertical_alignment(VerticalAlignment::Center).content(gauge(*n, most, &text)),
                 quiet(d, text).grid_column(2),
             ))));
         }

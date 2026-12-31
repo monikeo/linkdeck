@@ -3,7 +3,7 @@
 
 use ld_core::ethernet::{AddressSettings, FixedAddress};
 use ld_core::{Code, LdError, Result};
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
@@ -47,51 +47,81 @@ pub fn set_name_servers(adapter: &str, v6: bool, servers: &str) -> Result<()> {
     win32(unsafe { SetInterfaceDnsSettings(guid(adapter)?, &s) }.0, "change the name servers")
 }
 
+/// Registry value of LinkDeck with every adapter whose lookups go to the guard.
+pub const SENT_HERE: &str = "adapters";
+
+/// Whether the lookups of any adapter go to the guard, also of one that is not plugged in now.
+pub fn sent_here() -> bool {
+    crate::registry::read(SENT_HERE).is_some_and(|t| !t.is_empty())
+}
+
+/// The addresses the guard itself listens on. Another program can answer lookups on the rest of 127.0.0.0/8.
+pub fn is_guard(ip: &IpAddr) -> bool {
+    *ip == IpAddr::V4(Ipv4Addr::LOCALHOST) || *ip == IpAddr::V6(Ipv6Addr::LOCALHOST)
+}
+
+/// The addresses in a setting of Windows, which separates them with commas or spaces.
+pub fn addresses(text: &str) -> Vec<IpAddr> {
+    text.split([',', ' ']).filter_map(|s| s.trim().parse().ok()).collect()
+}
+
 /// Where LinkDeck keeps the servers an adapter had before its lookups went to the guard.
 pub fn saved_name_servers(adapter: &str) -> Option<Vec<IpAddr>> {
-    let text = crate::registry::read(&format!("dns.{adapter}"))?;
-    Some(text.split([',', ' ']).filter_map(|s| s.trim().parse().ok()).collect())
+    Some(addresses(&crate::registry::read(&format!("dns.{adapter}"))?))
 }
 
 /// The settings a person chose for this adapter. The guard's own address never counts as one.
 pub fn current(a: &crate::net::Adapter) -> AddressSettings {
     let fixed = a.ipv4().filter(|_| !a.dhcp).map(|(address, prefix)| FixedAddress { address, prefix, gateway: a.gateway4() });
-    let by_hand = || [false, true].iter().flat_map(|v6| name_servers(&a.guid, *v6).unwrap_or_default().split([',', ' ']).filter_map(|s| s.parse().ok()).collect::<Vec<IpAddr>>()).collect();
+    let by_hand = || [false, true].iter().flat_map(|v6| addresses(&name_servers(&a.guid, *v6).unwrap_or_default())).collect();
     AddressSettings { fixed, name_servers: saved_name_servers(&a.guid).unwrap_or_else(by_hand) }
 }
 
 /// The name servers the guard passes lookups to: the ones set by hand, or the ones the network handed out.
 pub fn upstream(a: &crate::net::Adapter) -> Vec<IpAddr> {
-    let direct: Vec<IpAddr> = a.name_servers.iter().copied().filter(|s| !s.is_loopback()).collect();
+    // Asking itself would never end.
+    let others = |all: Vec<IpAddr>| all.into_iter().filter(|s| !is_guard(s) && !is_placeholder(s)).collect::<Vec<_>>();
+    let direct = others(a.name_servers.clone());
     if !direct.is_empty() {
         return direct;
     }
-    let saved = saved_name_servers(&a.guid).unwrap_or_default();
+    let saved = others(saved_name_servers(&a.guid).unwrap_or_default());
     if !saved.is_empty() {
         return saved;
     }
     // Windows keeps the network's own answer here, also while another server is set.
-    let key = format!(r"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\{}", a.guid);
-    let text = crate::registry::machine(&key, "DhcpNameServer").unwrap_or_default();
-    text.split([',', ' ']).filter_map(|s| s.parse().ok()).collect()
+    let [v4, v6] = INTERFACES.map(|key| format!(r"{key}\{}", a.guid));
+    let own = others(addresses(&crate::registry::machine(&v4, "DhcpNameServer").unwrap_or_default()));
+    if !own.is_empty() {
+        return own;
+    }
+    // A network can have a name server for IPv6 only.
+    others(packed(&crate::registry::machine_bytes(&v6, "Dhcpv6DNSServers")))
+}
+
+/// IPv6 addresses as DHCP sends them: 16 bytes each, one behind the other.
+fn packed(bytes: &[u8]) -> Vec<IpAddr> {
+    bytes.as_chunks::<16>().0.iter().map(|b| Ipv6Addr::from(*b).into()).collect()
 }
 
 /// Where Windows keeps the settings of each adapter, for IPv4 and for IPv6.
 const INTERFACES: [&str; 2] = [r"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces", r"SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters\Interfaces"];
 
-/// Whether an adapter with these name servers asks only this PC.
-pub fn asks_this_pc(servers: &[IpAddr]) -> bool {
-    // Windows lists `fec0:` addresses for an adapter without an IPv6 name server. Nothing answers there.
-    let placeholder = |s: &IpAddr| matches!(s, IpAddr::V6(v) if v.segments()[0] & 0xFFC0 == 0xFEC0);
-    servers.iter().filter(|s| !placeholder(s)).all(IpAddr::is_loopback)
+/// Windows lists `fec0:` addresses for an adapter without an IPv6 name server. Nothing answers there.
+fn is_placeholder(ip: &IpAddr) -> bool {
+    matches!(ip, IpAddr::V6(v) if v.segments()[0] & 0xFFC0 == 0xFEC0)
+}
+
+/// Whether an adapter with these name servers asks only the guard.
+pub fn asks_the_guard(servers: &[IpAddr]) -> bool {
+    servers.iter().filter(|s| !is_placeholder(s)).all(is_guard)
 }
 
 /// True when a person or a program chose another name server for this adapter. An empty setting is no choice:
 /// it is what remains after a program put the network back to automatic.
 pub fn other_server_chosen(adapter: &str) -> bool {
     let chosen = |key: &str, name: &str| {
-        let text = crate::registry::machine(&format!(r"{key}\{adapter}"), name).unwrap_or_default();
-        text.split([',', ' ']).filter_map(|s| s.parse::<IpAddr>().ok()).any(|ip| !ip.is_loopback())
+        addresses(&crate::registry::machine(&format!(r"{key}\{adapter}"), name).unwrap_or_default()).iter().any(|ip| !is_guard(ip))
     };
     // The second value is the choice for one network only, in the settings of Windows 11.
     INTERFACES.iter().any(|key| chosen(key, "NameServer") || chosen(key, "ProfileNameServer"))
@@ -281,10 +311,19 @@ mod tests {
 
     #[test]
     fn only_this_pc_is_asked() {
-        let asks = |list: &[&str]| asks_this_pc(&list.iter().map(|s| s.parse().unwrap()).collect::<Vec<_>>());
+        let asks = |list: &[&str]| asks_the_guard(&list.iter().map(|s| s.parse().unwrap()).collect::<Vec<_>>());
         assert!(asks(&["127.0.0.1"]) && asks(&["127.0.0.1", "::1"]) && asks(&[]));
         assert!(asks(&["127.0.0.1", "fec0:0:0:ffff::1", "fec0:0:0:ffff::2"]), "placeholders are no servers");
         assert!(!asks(&["192.168.1.1"]) && !asks(&["127.0.0.1", "192.168.1.1"]) && !asks(&["127.0.0.1", "fe80::1"]));
+        assert!(!asks(&["127.0.0.2"]), "that is another program on this PC");
+    }
+
+    #[test]
+    fn ipv6_servers_from_the_network() {
+        let one: Ipv6Addr = "2606:4700:4700::1111".parse().unwrap();
+        let bytes = [one.octets(), Ipv6Addr::LOCALHOST.octets()].concat();
+        assert_eq!(packed(&bytes), [IpAddr::V6(one), Ipv6Addr::LOCALHOST.into()]);
+        assert!(packed(&bytes[..15]).is_empty() && packed(&[]).is_empty());
     }
 
     #[test]

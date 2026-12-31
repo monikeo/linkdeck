@@ -70,7 +70,7 @@ impl SettingsFile for Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ld_core::blocklist::ListSize;
+    use ld_core::blocklist::{AdsLevel, ListSize, YouTube};
     use ld_core::bluetooth::QualityChoice;
     use ld_core::ethernet::WhenCabled;
 
@@ -101,6 +101,23 @@ mod tests {
             assert_eq!(s.set(k, v).unwrap_err().code, Code::BadRequest, "{k}");
         }
         assert_eq!(s, before);
+    }
+
+    #[test]
+    fn every_kind_of_blocking_is_off_until_somebody_chooses_it() {
+        let mut s = Settings::default();
+        assert!(!s.uses_lists() && !s.http_pages && !s.websites);
+        for (k, v) in [("ads_list", "normal"), ("adult_sites", "on"), ("safe_search", "on"), ("youtube", "strict"), ("ways_around", "on")] {
+            let mut one = Settings::default();
+            one.set(k, v).unwrap();
+            assert!(one.uses_lists(), "{k}");
+            s.set(k, v).unwrap();
+        }
+        s.set("http_pages", "on").unwrap();
+        assert_eq!((s.ads_list, s.youtube), (AdsLevel::Normal, YouTube::Strict));
+        assert_eq!(s.set("ads_list", "huge").unwrap_err().code, Code::BadRequest);
+        s.block_nothing();
+        assert_eq!(s, Settings::default());
     }
 
     #[test]

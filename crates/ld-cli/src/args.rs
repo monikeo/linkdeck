@@ -19,6 +19,8 @@ pub enum What {
     /// Joining needs a password, which is asked for and never taken from the command line.
     Join { name: String, auth: Auth },
     Pair { id: String },
+    /// What the guard does already stays on, so this needs to know it first.
+    GuardOn { traffic: bool, websites: bool },
     Fix { area: Option<Area>, dry_run: bool, yes: bool },
     Report { out: Option<String> },
     /// Shows only one kind of device from the status.
@@ -241,7 +243,7 @@ fn read(first: &str, w: &mut Words) -> Result<What, String> {
             "on" => {
                 let (traffic, websites) = (w.flag("traffic"), w.flag("websites"));
                 // Without a choice, only the part that changes nothing on the PC starts.
-                What::Ask(C::GuardSet { traffic: traffic || !websites, websites })
+                What::GuardOn { traffic: traffic || !websites, websites }
             }
             x => return Err(unknown("guard", x)),
         },
@@ -490,8 +492,9 @@ mod tests {
         assert_eq!(ask(&["address", "set", "--dns=1.1.1.1,9.9.9.9", "Ethernet", "192.168.1.20/24", "--gateway", "192.168.1.1"]), Command::AdapterAddress { name: "Ethernet".into(), settings });
         assert_eq!(ask(&["wifi", "connect", "--", "--odd name"]), Command::WifiConnect { name: "--odd name".into() });
         assert_eq!(ask(&["wifi", "pin", "Home", "AA:BB:CC:DD:EE:01"]), Command::WifiPin { name: "Home".into(), bssid: [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 1] });
-        assert_eq!(ask(&["guard", "on"]), Command::GuardSet { traffic: true, websites: false });
-        assert_eq!(ask(&["guard", "on", "--websites"]), Command::GuardSet { traffic: false, websites: true });
+        assert_eq!(call(&["guard", "on"]), Ok(What::GuardOn { traffic: true, websites: false }));
+        assert_eq!(call(&["guard", "on", "--websites"]), Ok(What::GuardOn { traffic: false, websites: true }));
+        assert_eq!(ask(&["guard", "off"]), Command::GuardSet { traffic: false, websites: false });
         assert_eq!(call(&[]), Ok(What::Help));
     }
 }

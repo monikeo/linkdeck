@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Block rules in the Windows Filtering Platform. Windows enforces them with every LinkDeck process closed.
 
-use ld_core::blocklist::Range;
+use ld_core::blocklist::{PUBLIC, Range};
 use ld_core::{Code, LdError, Result};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::NetworkManagement::WindowsFilteringPlatform::*;
 use windows::Win32::System::Rpc::RPC_C_AUTHN_WINNT;
@@ -34,12 +34,37 @@ fn gone(rc: u32, what: &str) -> Result<()> {
 }
 
 struct AppId(*mut FWP_BYTE_BLOB);
+
+impl AppId {
+    fn of(path: &str) -> Result<Self> {
+        let mut app = std::ptr::null_mut();
+        // SAFETY: the path lives until the call returns, and `AppId` frees the answer.
+        win32(unsafe { FwpmGetAppIdFromFileName0(&HSTRING::from(path), &mut app) }, "find that program. Check the path")?;
+        Ok(Self(app))
+    }
+
+    fn condition(&self) -> FWPM_FILTER_CONDITION0 {
+        when(FWPM_CONDITION_ALE_APP_ID, FWP_BYTE_BLOB_TYPE, FWP_CONDITION_VALUE0_0 { byteBlob: self.0 })
+    }
+}
+
+/// “This field of a connection has this value.” Whatever `value` points at must outlive the condition.
+fn when(field: GUID, kind: FWP_DATA_TYPE, value: FWP_CONDITION_VALUE0_0) -> FWPM_FILTER_CONDITION0 {
+    let matches = if kind == FWP_RANGE_TYPE { FWP_MATCH_RANGE } else { FWP_MATCH_EQUAL };
+    FWPM_FILTER_CONDITION0 { fieldKey: field, matchType: matches, conditionValue: FWP_CONDITION_VALUE0 { r#type: kind, Anonymous: value } }
+}
+
 impl Drop for AppId {
     fn drop(&mut self) {
         // SAFETY: allocated by the platform and freed once.
         unsafe { FwpmFreeMemory0((&raw mut self.0).cast()) };
     }
 }
+
+/// Connections that programs on this PC open, and the ones they accept. A rule about a program or an address
+/// covers both.
+const OUT: [GUID; 2] = [FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6];
+const IN: [GUID; 2] = [FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6];
 
 /// While held, every LinkDeck block rule is overruled. Windows removes this by itself if the program ends.
 pub struct Pause {
@@ -49,7 +74,7 @@ pub struct Pause {
 impl Pause {
     pub fn begin() -> Result<Self> {
         let engine = Engine::with(FWPM_SESSION_FLAG_DYNAMIC)?;
-        for layer in [FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6] {
+        for layer in OUT.into_iter().chain(IN) {
             let mut title = wide("LinkDeck: blocking is paused");
             let mut top = u64::MAX;
             let mut f = FWPM_FILTER0 { layerKey: layer, subLayerKey: SUBLAYER, ..Default::default() };
@@ -123,19 +148,40 @@ impl Engine {
         Ok(id)
     }
 
-    /// Stops new connections of one program, for IPv4 and IPv6 together.
+    /// Stops new connections of one program in both directions, for IPv4 and IPv6 together.
     pub fn block_app(&self, path: &str) -> Result<Vec<u64>> {
-        let mut app = std::ptr::null_mut();
-        win32(unsafe { FwpmGetAppIdFromFileName0(&HSTRING::from(path), &mut app) }, "find that program. Check the path")?;
-        let app = AppId(app);
-        let mut condition = [FWPM_FILTER_CONDITION0 {
-            fieldKey: FWPM_CONDITION_ALE_APP_ID,
-            matchType: FWP_MATCH_EQUAL,
-            conditionValue: FWP_CONDITION_VALUE0 { r#type: FWP_BYTE_BLOB_TYPE, Anonymous: FWP_CONDITION_VALUE0_0 { byteBlob: app.0 } },
-        }];
+        let app = AppId::of(path)?;
+        let mut condition = [app.condition()];
         self.transaction(|| {
             self.prepare()?;
-            [FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6].into_iter().map(|l| self.add("LinkDeck: block program", l, &mut condition)).collect()
+            OUT.into_iter().chain(IN).map(|l| self.add("LinkDeck: block program", l, &mut condition)).collect()
+        })
+    }
+
+    /// Stops these browsers from opening pages without encryption (port 80) on the internet. Everything at home
+    /// stays open. Conditions on one field are alternatives, and those on different fields must all be true.
+    pub fn block_http(&self, browsers: &[String]) -> Result<Vec<u64>> {
+        // A browser can be uninstalled at any moment. The others still count.
+        let apps: Vec<AppId> = browsers.iter().filter_map(|p| AppId::of(p).ok()).collect();
+        if apps.is_empty() {
+            return Err(LdError::new(Code::NotFound, "None of these browsers is on this PC any more."));
+        }
+        let number = |n: u32| FWP_VALUE0 { r#type: FWP_UINT32, Anonymous: FWP_VALUE0_0 { uint32: n } };
+        let mut v4: Vec<FWP_RANGE0> = PUBLIC.iter().map(|(from, to)| FWP_RANGE0 { valueLow: number(from.to_bits()), valueHigh: number(to.to_bits()) }).collect();
+        // Every public IPv6 address, and the public IPv4 ones that a phone network reaches through IPv6.
+        let mut v6 = [("2000::", 3), ("64:ff9b::", 96)].map(|(a, n)| FWP_V6_ADDR_AND_MASK { addr: a.parse::<Ipv6Addr>().map(|a| a.octets()).unwrap_or_default(), prefixLength: n });
+
+        let mut base: Vec<_> = apps.iter().map(AppId::condition).collect();
+        base.push(when(FWPM_CONDITION_IP_PROTOCOL, FWP_UINT8, FWP_CONDITION_VALUE0_0 { uint8: 6 }));
+        base.push(when(FWPM_CONDITION_IP_REMOTE_PORT, FWP_UINT16, FWP_CONDITION_VALUE0_0 { uint16: 80 }));
+        let mut on_v4 = base.clone();
+        on_v4.extend(v4.iter_mut().map(|r| when(FWPM_CONDITION_IP_REMOTE_ADDRESS, FWP_RANGE_TYPE, FWP_CONDITION_VALUE0_0 { rangeValue: r })));
+        let mut on_v6 = base;
+        on_v6.extend(v6.iter_mut().map(|m| when(FWPM_CONDITION_IP_REMOTE_ADDRESS, FWP_V6_ADDR_MASK, FWP_CONDITION_VALUE0_0 { v6AddrMask: m })));
+        self.transaction(|| {
+            self.prepare()?;
+            let title = "LinkDeck: pages without encryption";
+            Ok(vec![self.add(title, OUT[0], &mut on_v4)?, self.add(title, OUT[1], &mut on_v6)?])
         })
     }
 
@@ -147,15 +193,11 @@ impl Engine {
         let mut masks: Vec<FWP_V4_ADDR_AND_MASK> = ranges.iter().map(|r| FWP_V4_ADDR_AND_MASK { addr: r.base.to_bits(), mask: r.mask() }).collect();
         let mut conditions: Vec<_> = masks
             .iter_mut()
-            .map(|m| FWPM_FILTER_CONDITION0 {
-                fieldKey: FWPM_CONDITION_IP_REMOTE_ADDRESS,
-                matchType: FWP_MATCH_EQUAL,
-                conditionValue: FWP_CONDITION_VALUE0 { r#type: FWP_V4_ADDR_MASK, Anonymous: FWP_CONDITION_VALUE0_0 { v4AddrMask: m } },
-            })
+            .map(|m| when(FWPM_CONDITION_IP_REMOTE_ADDRESS, FWP_V4_ADDR_MASK, FWP_CONDITION_VALUE0_0 { v4AddrMask: m }))
             .collect();
         self.transaction(|| {
             self.prepare()?;
-            Ok(vec![self.add(title, FWPM_LAYER_ALE_AUTH_CONNECT_V4, &mut conditions)?])
+            [OUT[0], IN[0]].into_iter().map(|l| self.add(title, l, &mut conditions)).collect()
         })
     }
 
@@ -164,14 +206,10 @@ impl Engine {
             IpAddr::V4(base) => self.block_ranges("LinkDeck: block address", &[Range { base, prefix: 32 }]),
             IpAddr::V6(ip) => {
                 let mut bytes = FWP_BYTE_ARRAY16 { byteArray16: ip.octets() };
-                let mut c = [FWPM_FILTER_CONDITION0 {
-                    fieldKey: FWPM_CONDITION_IP_REMOTE_ADDRESS,
-                    matchType: FWP_MATCH_EQUAL,
-                    conditionValue: FWP_CONDITION_VALUE0 { r#type: FWP_BYTE_ARRAY16_TYPE, Anonymous: FWP_CONDITION_VALUE0_0 { byteArray16: &mut bytes } },
-                }];
+                let mut c = [when(FWPM_CONDITION_IP_REMOTE_ADDRESS, FWP_BYTE_ARRAY16_TYPE, FWP_CONDITION_VALUE0_0 { byteArray16: &mut bytes })];
                 self.transaction(|| {
                     self.prepare()?;
-                    Ok(vec![self.add("LinkDeck: block address", FWPM_LAYER_ALE_AUTH_CONNECT_V6, &mut c)?])
+                    [OUT[1], IN[1]].into_iter().map(|l| self.add("LinkDeck: block address", l, &mut c)).collect()
                 })
             }
         }

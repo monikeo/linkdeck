@@ -90,14 +90,16 @@ impl Traffic {
         i.meter.since(seen)
     }
 
-    /// Waits for a new program or the end of the time, then collects everything.
+    /// Waits for a new program, for counting to begin or end, or for the end of the time, then collects
+    /// everything. It also waits while nothing is counted, because the agent asks again at once.
     pub fn wait(&self, time: Duration) -> Batch {
         let mut i = self.inner.lock().unwrap();
         i.turn += 1;
         let turn = i.turn;
         // Wakes an older caller, whose agent is most likely gone.
         self.news.notify_all();
-        let (mut i, _) = self.news.wait_timeout_while(i, time, |i| i.turn == turn && i.on && i.fresh.is_empty()).unwrap();
+        let on = i.on;
+        let (mut i, _) = self.news.wait_timeout_while(i, time, |i| i.turn == turn && i.on == on && i.fresh.is_empty()).unwrap();
         if i.turn != turn {
             return Batch::default();
         }
@@ -167,6 +169,23 @@ mod tests {
         let b = t.wait(Duration::from_millis(50));
         assert!(b.fresh.is_empty());
         assert_eq!(b.programs, [("a.exe".into(), Bytes { sent: 0, received: 100 })]);
+    }
+
+    #[test]
+    fn the_agent_rests_while_nothing_is_counted() {
+        let t = Arc::new(Traffic::default());
+        let from = Instant::now();
+        assert!(t.wait(Duration::from_millis(80)).programs.is_empty());
+        assert!(from.elapsed() >= Duration::from_millis(70), "an answer at once would be asked for again at once");
+        let waiting = {
+            let t = t.clone();
+            std::thread::spawn(move || t.wait(Duration::from_secs(60)))
+        };
+        self::waiting(&t, 2);
+        let from = Instant::now();
+        t.set_on(true);
+        waiting.join().unwrap();
+        assert!(from.elapsed() < Duration::from_secs(20), "it hears that counting begins");
     }
 
     #[test]

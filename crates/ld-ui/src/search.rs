@@ -59,7 +59,9 @@ fn search(state: &State, networks: &[Network], text: &str, now: i64) -> Vec<Hit>
 fn everything(state: &State, networks: &[Network], now: i64) -> Vec<Hit> {
     let mut all = Vec::new();
     for f in &state.faults {
-        all.push(Hit { key: crate::screens::fault_key(f), glyph: crate::parts::WARNING, name: f.title.clone(), about: f.cause.clone(), label: "Fix".into(), act: Some(Msg::Fix(f.clone())) });
+        // What only a person can do has its buttons on the Health screen.
+        let (label, act) = if f.steps.iter().any(|s| !s.manual()) { ("Fix", Msg::Fix(f.clone())) } else { ("See fix", Msg::Open(Page::Health)) };
+        all.push(Hit { key: crate::screens::fault_key(f), glyph: crate::parts::WARNING, name: f.title.clone(), about: f.cause.clone(), label: label.into(), act: Some(act) });
     }
     for d in state.devices.values() {
         let (label, act) = match main_action(d) {
@@ -150,6 +152,17 @@ mod tests {
     fn a_new_network_with_a_password_opens_its_screen() {
         assert!(matches!(first("home").act, Some(Msg::Do(_, Command::WifiConnect { .. }))));
         assert!(matches!(first("cafe").act, Some(Msg::Open(Page::Wifi))));
+    }
+
+    #[test]
+    fn only_a_fault_with_a_step_for_linkdeck_offers_to_fix_it() {
+        use ld_core::rules::{Finding, RuleId, StepKind};
+        let fault = |title: &str, steps: &[StepKind]| Finding { rule: RuleId::SignInWaiting, device: None, title: title.into(), cause: String::new(), steps: steps.to_vec() };
+        let mut s = state();
+        s.faults = vec![fault("Sign in first", &[StepKind::OpenSignInPage]), fault("No address", &[StepKind::OpenSignInPage, StepKind::RenewAddress])];
+        let hit = |text: &str| search(&s, &[], text, 0).remove(0);
+        assert!(matches!(hit("sign in").act, Some(Msg::Open(Page::Health))));
+        assert!(matches!(hit("no address").act, Some(Msg::Fix(_))));
     }
 
     #[test]

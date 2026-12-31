@@ -24,7 +24,7 @@ pub struct Watchers {
     _network: Option<net::Watch>,
     _settings: Option<netcfg::Watch>,
     _usb: Option<usb::Watch>,
-    _radio: Option<radio::Watch>,
+    _radio: Option<usb::Watch>,
     _sound: Option<usb::Watch>,
     _parts: Option<usb::Watch>,
 }
@@ -39,7 +39,7 @@ pub fn watch(s: &Arc<Shared>) -> Watchers {
         }
     };
     let note = |what: &str, e: LdError| s.log(&format!("no notices for {what}: {}", e.message));
-    let (b, p, r, a) = (s.sender(), s.sender(), s.sender(), s.sender());
+    let (b, p, a) = (s.sender(), s.sender(), s.sender());
     if let Err(e) = system::on_power(move |awake| {
         let _ = p.send(Msg::Power(awake));
     }) {
@@ -61,11 +61,7 @@ pub fn watch(s: &Arc<Shared>) -> Watchers {
         .map_err(|e| note("network settings", e))
         .ok(),
         _usb: usb::Watch::new(changed(&[Topic::Usb, Topic::Drivers])).map_err(|e| note("USB", e)).ok(),
-        _radio: radio::Watch::new(move |kind, state| {
-            let _ = r.send(Msg::Event(Event::Radio { kind, state }));
-        })
-        .map_err(|e| note("radios", e))
-        .ok(),
+        _radio: usb::Watch::bluetooth(changed(&[Topic::Radios, Topic::Drivers])).map_err(|e| note("Bluetooth radios", e)).ok(),
         _sound: usb::Watch::sound(changed(&[Topic::Audio])).map_err(|e| note("sound", e)).ok(),
         _parts: usb::Watch::parts(changed(&[Topic::Parts])).map_err(|e| note("displays and cameras", e)).ok(),
     }
@@ -183,7 +179,7 @@ pub fn roll_back(s: &Shared, state: &State, name: &str) -> Result<Reply> {
 
 /// Radio drivers with the row they belong to.
 pub fn driver_devices(s: &Shared) -> Vec<(DeviceId, DeviceKind, Driver)> {
-    let wifi = s.wlan.as_ref().and_then(|w| w.interfaces().ok()).unwrap_or_default();
+    let wifi = s.wlan().map(|x| x.1).unwrap_or_default();
     let cables = net::adapters().unwrap_or_default();
     usb::radio_drivers()
         .into_iter()
@@ -202,7 +198,12 @@ pub fn driver_devices(s: &Shared) -> Vec<(DeviceId, DeviceKind, Driver)> {
 /// Writes down a new driver version, also one that Windows Update changed silently.
 pub fn note_drivers(s: &Shared) {
     let (now, build) = (system::now(), system::os_build());
+    let mut seen = HashSet::new();
     for (id, kind, d) in driver_devices(s) {
+        // Two equal adapters have one name and so one row. It must not change with every look.
+        if !seen.insert(id.clone()) {
+            continue;
+        }
         let store = s.store();
         let new = store.device(&id, kind, &d.name, now).and_then(|row| store.driver_seen(row, &d.version, &d.inf, &build, now));
         match new {
@@ -228,8 +229,20 @@ pub fn journal(s: &Shared) -> Result<Reply> {
 
 // ---- Radios and hotspot ------------------------------------------------------------------------
 
-pub fn read_radios() -> Vec<Change> {
-    radio::list().unwrap_or_default().into_iter().map(|(kind, state)| Change::Event(Event::Radio { kind, state })).collect()
+static RADIOS: Mutex<Option<radio::Watch>> = Mutex::new(None);
+
+pub fn read_radios(s: &Shared, state: &State) -> Vec<Change> {
+    // Windows tells only about the radios that were there when somebody asked, so a new radio needs a new
+    // watch. It comes before the list, so nothing is missed between the two.
+    let tx = s.sender();
+    let watch = radio::Watch::new(move |kind, state| {
+        let _ = tx.send(Msg::Event(Event::Radio { kind, state }));
+    });
+    let old = std::mem::replace(&mut *RADIOS.lock().unwrap(), watch.map_err(|e| s.log(&format!("no notices for radios: {}", e.message))).ok());
+    drop(old);
+    let Ok(now) = radio::list() else { return vec![] };
+    let gone = state.radios.keys().filter(|k| !now.iter().any(|n| n.0 == **k)).map(|k| Event::RadioGone(*k)).collect::<Vec<_>>();
+    gone.into_iter().chain(now.into_iter().map(|(kind, state)| Event::Radio { kind, state })).map(Change::Event).collect()
 }
 
 pub fn set_radio(s: &Shared, state: &State, kind: RadioKind, on: bool) -> Result<Reply> {
@@ -334,14 +347,15 @@ pub fn sound_changed(s: &Arc<Shared>) -> Vec<Change> {
     let devices_changed = std::mem::replace(&mut *SOUND_DEVICES.lock().unwrap(), ids.clone()) != ids;
     if devices_changed {
         prefer(s, &all);
-        // Listens for microphone use only while a headset with a call mode is there.
-        let tx = s.sender();
-        let watch = audio::MicrophoneUse::watch(move || {
-            let _ = tx.send(Msg::Changed(Topic::Audio));
-        });
-        let old = std::mem::replace(&mut *MICROPHONES.lock().unwrap(), watch.ok());
-        drop(old);
     }
+    // Listens for microphone use only while a headset with a call mode is there. A program that began to
+    // record since the last time is heard only by a new watch.
+    let tx = s.sender();
+    let watch = audio::MicrophoneUse::watch(move || {
+        let _ = tx.send(Msg::Changed(Topic::Audio));
+    });
+    let old = std::mem::replace(&mut *MICROPHONES.lock().unwrap(), watch.ok());
+    drop(old);
     // Which headsets have fallen into call quality, and because of which program.
     let users = audio::call_quality_users().unwrap_or_default();
     let map = s.bluetooth.lock().unwrap().clone();
@@ -373,7 +387,7 @@ pub fn microphone_user(s: &Shared, id: &DeviceId) -> Option<String> {
 /// Makes the user's best device that is present the default. Runs only when devices came or went,
 /// so a choice made by hand in between stays.
 fn prefer(s: &Shared, all: &[audio::Endpoint]) {
-    if !s.caps.default_device_switch {
+    if !s.caps().default_device_switch {
         return;
     }
     let x = s.settings();
@@ -434,7 +448,9 @@ pub fn show_window(settings: bool, hidden: bool) -> Result<Reply> {
         let program = std::env::current_exe().ok().and_then(|p| Some(p.parent()?.join("ld-ui.exe"))).filter(|p| p.exists());
         let program = program.ok_or_else(|| LdError::new(Code::NotFound, "LinkDeck's window (ld-ui.exe) is missing. Install LinkDeck again."))?;
         const NO_CONSOLE: u32 = 0x0800_0000;
-        let started = std::process::Command::new(program).arg("--hidden").creation_flags(NO_CONSOLE).spawn();
+        // Without this the window would inherit the low priority that the agent has while nobody looks.
+        const NORMAL_PRIORITY: u32 = 0x20;
+        let started = std::process::Command::new(program).arg("--hidden").creation_flags(NO_CONSOLE | NORMAL_PRIORITY).spawn();
         *child = Some(started.map_err(|e| LdError::new(Code::Windows, format!("LinkDeck's window could not start ({e}).")))?);
     }
     Ok(Reply::Done("LinkDeck is open.".into()))

@@ -47,7 +47,7 @@ fn on_record(c: &Command) -> Option<(&'static str, Option<String>)> {
         // The fault itself is known only afterwards.
         C::Fix { dry_run: false, .. } | C::FixFault { .. } => ("Repair", None),
         C::Block { target, .. } => ("Block", Some(target_text(target))),
-        C::Unblock { target, .. } => ("Allow", Some(target_text(target))),
+        C::Unblock { target, .. } | C::BlockEnd { target, .. } => ("Allow", Some(target_text(target))),
         C::BlockPause { .. } => ("Pause blocking", None),
         C::BlockResume => ("Resume blocking", None),
         C::BlockClear => ("Remove every rule", None),
@@ -173,6 +173,7 @@ fn act(s: &Arc<Shared>, state: &State, command: Command) -> Result<Reply> {
 
         C::Block { target, seconds } => services::block(s, target, seconds),
         C::Unblock { target, seconds } => services::unblock(s, target, seconds),
+        C::BlockEnd { target, only_due } => services::end_block(s, target, only_due),
         C::BlockList => services::list(s),
         C::BlockPause { seconds } => services::pause(s, seconds),
         C::BlockResume => services::resume(s),
@@ -188,8 +189,15 @@ fn act(s: &Arc<Shared>, state: &State, command: Command) -> Result<Reply> {
         C::DeleteHistory => {
             // What the guard still holds belongs to the past too, and would come back within the hour.
             services::collect(s);
-            s.store().delete_history()?;
-            Ok(Reply::Done("The traffic history, the driver journal and the action list are empty. Your settings and block rules stay.".into()))
+            {
+                // The record of the open connection goes too. The next reading begins a new one.
+                let mut span = s.span.lock().unwrap();
+                s.store().delete_history()?;
+                span.take();
+            }
+            s.post(Msg::Changed(Topic::Wifi));
+            s.post(Msg::Changed(Topic::Drivers));
+            Ok(Reply::Done("The traffic history, the driver journal and the action list are empty. Your settings, block rules and choices for devices stay.".into()))
         }
         C::AskLocation => {
             let allowed = features::ask_for_location()?;
@@ -235,6 +243,9 @@ fn cabled(s: &Arc<Shared>, choice: WhenCabled) -> Result<Reply> {
     ))
 }
 
+/// The settings that choose what website blocking refuses or changes.
+const LISTS: [&str; 6] = ["threat_list", "ads_list", "adult_sites", "safe_search", "youtube", "ways_around"];
+
 /// Changes one setting, and carries out what it means.
 fn set(s: &Arc<Shared>, key: &str, value: &str) -> Result<Reply> {
     let old = s.settings();
@@ -246,12 +257,15 @@ fn set(s: &Arc<Shared>, key: &str, value: &str) -> Result<Reply> {
         "traffic" | "websites" => return services::set_guard(s, new.traffic, new.websites),
         "when_cabled" => return cabled(s, new.when_cabled),
         "hotspot_always_on" => return other::set_hotspot(s, ld_win::hotspot::read().on || new.hotspot_always_on, new.hotspot_always_on),
-        "bad_networks" => services::set_bad_networks(s, new.bad_networks)?,
+        "http_pages" => return services::set_http(s, new.http_pages),
+        "bad_networks" => return services::set_bad_networks(s, new.bad_networks),
         "start_with_windows" => {
             let program = std::env::current_exe().map_err(|e| LdError::new(Code::Windows, format!("LinkDeck could not find its own program file ({e}).")))?;
             ld_win::registry::start_at_sign_in(new.start_with_windows.then_some(program.as_path()))?;
         }
-        "threat_list" if new.websites && new.threat_list != old.threat_list => more = " The guard loads the list in the background.",
+        k if LISTS.contains(&k) && new != old && new.uses_lists() => {
+            more = if new.websites { " The guard loads what is missing in the background." } else { " This counts as soon as website blocking is on." };
+        }
         "shortcut" | "shortcut_key" if old.shortcut_text() != new.shortcut_text() => {
             let letter = new.shortcut.then_some(new.shortcut_key);
             if s.tray.get().is_some_and(|t| !t.shortcut(letter)) {
@@ -262,11 +276,8 @@ fn set(s: &Arc<Shared>, key: &str, value: &str) -> Result<Reply> {
         _ => {}
     }
     s.change_settings(|x| x.set(key, value))?;
-    if matches!(key, "threat_list" | "allow_sites" | "name_server") {
+    if LISTS.contains(&key) || matches!(key, "allow_sites" | "name_server") {
         services::configure(s)?;
-    }
-    if key == "bad_networks" {
-        services::follow_guard(s);
     }
     Ok(Reply::Done(format!("Saved.{more}")))
 }

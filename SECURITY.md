@@ -18,8 +18,9 @@ Only the newest release gets fixes.
 ## What LinkDeck cannot protect from
 
 - **Malware that already runs as you.** Signature checks and the broker's own question make its work harder, and no more than that.
-- **Encrypted lookups.** A VPN, or a program that brings its own encrypted name lookups, goes around website blocking.
+- **Encrypted lookups.** A VPN, or a program that brings its own encrypted name lookups, goes around website blocking. "Ways around blocking" makes that harder and no more.
 - **The first connection of a new program.** Without a kernel driver LinkDeck can only report it just after it happened.
+- **Connections that are open already.** A new rule for a program or an address stops new ones, in both directions. An open one stays until it closes.
 
 ## How it is built
 

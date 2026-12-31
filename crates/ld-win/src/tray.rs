@@ -15,6 +15,12 @@ const CALLBACK: u32 = WM_APP + 1;
 const UPDATE: u32 = WM_APP + 2;
 const SHORTCUT: u32 = WM_APP + 3;
 const ICON_ID: u32 = 1;
+/// The icon was chosen with the keyboard.
+const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
+/// The timer that tries to show the icon again.
+const RETRY: usize = 1;
+/// Explorer can take a while after sign-in. After two minutes only its own message counts.
+const TRIES: u8 = 24;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrayEvent {
@@ -44,6 +50,10 @@ struct Inner {
     look: Look,
     /// The number of the shortcut in use, 1 or 2.
     shortcut: i32,
+    /// How often the icon may still be tried again.
+    tries: u8,
+    /// When the icon was chosen last, in Windows' milliseconds.
+    chosen: Option<i32>,
     menu: Box<dyn Fn() -> Menu>,
     sink: Box<dyn Fn(TrayEvent)>,
 }
@@ -89,18 +99,18 @@ fn copy_into(target: &mut [u16], text: &str) {
     target[..w.len()].copy_from_slice(&w);
 }
 
-fn show(window: HWND, inner: &Inner, message: NOTIFY_ICON_MESSAGE) -> bool {
+fn show(window: HWND, icon: HICON, look: &Look, message: NOTIFY_ICON_MESSAGE) -> bool {
     let mut d = NOTIFYICONDATAW {
         cbSize: size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: window,
         uID: ICON_ID,
         uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP,
         uCallbackMessage: CALLBACK,
-        hIcon: inner.icon[usize::from(inner.look.warn)],
+        hIcon: icon,
         ..Default::default()
     };
-    copy_into(&mut d.szTip, &inner.look.tip);
-    if let Some((title, text)) = &inner.look.notice {
+    copy_into(&mut d.szTip, &look.tip);
+    if let Some((title, text)) = &look.notice {
         d.uFlags |= NIF_INFO;
         d.dwInfoFlags = NIIF_INFO | NIIF_RESPECT_QUIET_TIME;
         copy_into(&mut d.szInfoTitle, title);
@@ -115,6 +125,29 @@ fn show(window: HWND, inner: &Inner, message: NOTIFY_ICON_MESSAGE) -> bool {
         }
         ok
     }
+}
+
+/// Changes the icon, or adds it if Windows does not have it. A busy Explorer refuses both for a moment.
+/// Windows can call `procedure` while this waits for Explorer, so nothing stays borrowed meanwhile.
+fn show_again(window: HWND) {
+    let Some((icon, look)) = INNER.with_borrow(|i| i.as_ref().map(|i| (i.icon[usize::from(i.look.warn)], i.look.clone()))) else { return };
+    let shown = show(window, icon, &look, NIM_MODIFY) || show(window, icon, &look, NIM_ADD);
+    INNER.with_borrow_mut(|i| {
+        let Some(i) = i else { return };
+        if shown {
+            i.look.notice = None;
+        } else if i.tries > 0 {
+            i.tries -= 1;
+            // SAFETY: the timer belongs to this thread's own window.
+            unsafe { SetTimer(Some(window), RETRY, 5000, None) };
+        }
+    });
+}
+
+/// Windows reports one click or key press as two messages, and the second one must not close what the first
+/// one opened.
+fn is_new(last: &mut Option<i32>, at: i32) -> bool {
+    last.replace(at).is_none_or(|l| at.wrapping_sub(l) as u32 > 250)
 }
 
 /// Draws a small link symbol, so no image file is needed. The warning form adds an orange corner,
@@ -132,8 +165,11 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
     match message {
         CALLBACK => {
             match (l.0 as u32) & 0xFFFF {
-                WM_LBUTTONUP | NIN_SELECT => {
-                    emit(TrayEvent::Open);
+                WM_LBUTTONUP | NIN_SELECT | NIN_KEYSELECT => {
+                    let at = unsafe { GetMessageTime() };
+                    if INNER.with_borrow_mut(|i| i.as_mut().is_some_and(|i| is_new(&mut i.chosen, at))) {
+                        emit(TrayEvent::Open);
+                    }
                 }
                 NIN_POPUPOPEN => {
                     emit(TrayEvent::Hover);
@@ -153,10 +189,14 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
             INNER.with_borrow_mut(|i| {
                 if let Some(i) = i {
                     i.look = *look;
-                    show(window, i, NIM_MODIFY);
-                    i.look.notice = None;
                 }
             });
+            show_again(window);
+            LRESULT(0)
+        }
+        WM_TIMER if w.0 == RETRY => {
+            let _ = unsafe { KillTimer(Some(window), RETRY) };
+            show_again(window);
             LRESULT(0)
         }
         SHORTCUT => {
@@ -174,14 +214,15 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
             LRESULT(0)
         }
         WM_DESTROY => {
-            INNER.with_borrow(|i| i.as_ref().map(|i| show(window, i, NIM_DELETE)));
+            show(window, HICON::default(), &Look::default(), NIM_DELETE);
             unsafe { PostQuitMessage(0) };
             LRESULT(0)
         }
         _ => {
             // Explorer restarted, so the icon has to be added again.
             if INNER.with_borrow(|i| i.as_ref().is_some_and(|i| i.taskbar_made == message && message != 0)) {
-                INNER.with_borrow(|i| i.as_ref().map(|i| show(window, i, NIM_ADD)));
+                INNER.with_borrow_mut(|i| i.as_mut().map(|i| i.tries = TRIES));
+                show_again(window);
             }
             unsafe { DefWindowProcW(window, message, w, l) }
         }
@@ -228,12 +269,14 @@ pub fn run(tip: &str, shortcut: Option<char>, menu: impl Fn() -> Menu + 'static,
             taskbar_made: RegisterWindowMessageW(h!("TaskbarCreated")),
             look: Look { tip: tip.into(), ..Look::default() },
             shortcut: 1,
+            tries: TRIES,
+            chosen: None,
             menu: Box::new(menu),
             sink: Box::new(sink),
         };
-        // Explorer may still be starting right after sign-in. `TaskbarCreated` adds the icon then.
-        show(window, &inner, NIM_ADD);
+        // Explorer may still be starting right after sign-in. `TaskbarCreated` or the timer adds the icon then.
         INNER.set(Some(inner));
+        show_again(window);
         ready(Remote(window.0 as isize), shortcut.is_some_and(|c| hold(window, 1, c as u32)));
         let mut m = MSG::default();
         loop {
@@ -246,5 +289,21 @@ pub fn run(tip: &str, shortcut: Option<char>, menu: impl Fn() -> Menu + 'static,
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_click_counts_once() {
+        let mut last = None;
+        assert!(is_new(&mut last, 1000));
+        assert!(!is_new(&mut last, 1000) && !is_new(&mut last, 1010));
+        assert!(is_new(&mut last, 1500));
+        // The clock of Windows' messages starts again after 49 days.
+        last = Some(i32::MAX - 10);
+        assert!(!is_new(&mut last, i32::MIN + 10) && is_new(&mut last, i32::MIN + 5000));
     }
 }

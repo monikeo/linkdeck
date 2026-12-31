@@ -14,6 +14,7 @@ use ld_win::net::{self, Adapter, AdapterKind, Echo};
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 pub fn read_cables() -> Vec<Device> {
@@ -259,6 +260,7 @@ pub fn wake(mac: &str) -> Result<Reply> {
 
 /// Where the counters stood at one moment. Rates are the difference to the next one.
 struct Sample {
+    round: u32,
     at: Instant,
     adapters: Vec<(String, u32, Bytes)>,
     guard: Option<services::Meter>,
@@ -266,6 +268,14 @@ struct Sample {
 
 /// The last look of an open traffic screen, which asks once a second.
 static LAST: Mutex<Option<Sample>> = Mutex::new(None);
+
+/// Counts the changes of the network, so a sample from before one is not used after it.
+static ROUND: AtomicU32 = AtomicU32::new(0);
+
+/// An adapter came, left or changed.
+pub fn adapters_changed() {
+    ROUND.fetch_add(1, Ordering::SeqCst);
+}
 
 /// Nobody shows traffic any more, so the guard's line can be closed too.
 pub fn forget_rates() {
@@ -279,15 +289,20 @@ fn bytes(index: u32) -> Option<Bytes> {
 
 /// What uses the network right now: over the last second, or since the previous look.
 pub fn top(s: &Shared, wait: bool) -> Result<Reply> {
-    let last = if wait { None } else { LAST.lock().unwrap().take().filter(|l| l.at.elapsed() < Duration::from_secs(5)) };
+    let round = ROUND.load(Ordering::SeqCst);
+    let last = if wait { None } else { LAST.lock().unwrap().take().filter(|l| l.round == round && l.at.elapsed() < Duration::from_secs(5)) };
     let mut measured = wait || last.is_some();
     let mut last = match last {
         Some(l) => l,
         None => {
             let up = net::adapters()?.into_iter().filter(|a| a.up);
-            Sample { at: Instant::now(), adapters: up.filter_map(|a| Some((a.name, a.index, bytes(a.index)?))).collect(), guard: services::Meter::open(s) }
+            Sample { round, at: Instant::now(), adapters: up.filter_map(|a| Some((a.name, a.index, bytes(a.index)?))).collect(), guard: services::Meter::open(s) }
         }
     };
+    if last.guard.is_none() {
+        // Counting per program can be switched on while the screen is open.
+        last.guard = services::Meter::open(s);
+    }
     if wait {
         std::thread::sleep(Duration::from_secs(1));
     }
@@ -339,7 +354,7 @@ pub fn report(s: &Shared, state: &State, faults: &[ld_core::rules::Finding]) -> 
     use std::fmt::Write;
     let mut t = String::new();
     let _ = writeln!(t, "LinkDeck {}, Windows {}, {}", env!("CARGO_PKG_VERSION"), ld_win::system::os_build(), std::env::consts::ARCH);
-    let _ = writeln!(t, "Abilities: {:?}", s.caps);
+    let _ = writeln!(t, "Abilities: {:?}", s.caps());
     let _ = writeln!(t, "Location access: {:?}", state.location_allowed);
     let _ = writeln!(t, "\nAdapters");
     for a in net::adapters().unwrap_or_default() {

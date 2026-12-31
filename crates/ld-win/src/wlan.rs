@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Wi-Fi: one client handle for the life of the agent, fed by notifications.
+//! Wi-Fi: one client handle for as long as the Wi-Fi service runs, fed by notifications.
 
 use ld_core::beacon;
 use ld_core::command::{Facts, Secret};
@@ -8,6 +8,7 @@ use ld_core::wifi::{AccessPoint, Auth};
 use ld_core::{Code, LdError, Result};
 use std::ffi::c_void;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::NetworkManagement::WiFi::*;
 use windows::core::{BOOL, GUID, HSTRING, PCWSTR, PWSTR};
@@ -91,6 +92,13 @@ pub struct Current {
 pub struct Wlan {
     client: HANDLE,
     sink: *mut Sink,
+    lost: AtomicBool,
+}
+
+/// What Windows answers when the Wi-Fi service stopped or restarted, and the line to it is dead: a handle it
+/// does not know, a service that does not run, or nobody at the other end.
+fn line_is_dead(rc: u32) -> bool {
+    matches!(rc, 6 | 1062 | 1702 | 1717 | 1722 | 1726 | 1727 | 1753)
 }
 
 // SAFETY: a WLAN client handle may be used from any thread, and the sink is only freed on drop.
@@ -159,7 +167,7 @@ impl Wlan {
         // SAFETY: both out-pointers are valid for the call.
         win32(unsafe { WlanOpenHandle(2, None, &mut version, &mut client) }, "open the Wi-Fi service")?;
         let sink: *mut Sink = Box::into_raw(Box::new(Arc::new(on_event)));
-        let this = Self { client, sink };
+        let this = Self { client, sink, lost: AtomicBool::new(false) };
         this.watch_signal(false)?;
         Ok(this)
     }
@@ -179,7 +187,11 @@ impl Wlan {
 
     pub fn interfaces(&self) -> Result<Vec<Interface>> {
         let mut list = std::ptr::null_mut();
-        win32(unsafe { WlanEnumInterfaces(self.client, None, &mut list) }, "list Wi-Fi adapters")?;
+        let rc = unsafe { WlanEnumInterfaces(self.client, None, &mut list) };
+        if line_is_dead(rc) {
+            self.lost.store(true, Ordering::Relaxed);
+        }
+        win32(rc, "list Wi-Fi adapters")?;
         let list = Owned(list);
         // SAFETY: Windows filled `dwNumberOfItems` entries.
         let found = unsafe { items((*list.0).InterfaceInfo.as_ptr(), (*list.0).dwNumberOfItems) };
@@ -191,6 +203,11 @@ impl Wlan {
                 connected: i.isState == wlan_interface_state_connected,
             })
             .collect())
+    }
+
+    /// The service restarted since this was opened. Nothing works with it any more, and no event comes.
+    pub fn lost(&self) -> bool {
+        self.lost.load(Ordering::Relaxed)
     }
 
     /// Starts a scan. The result arrives as `ScanDone`, or after 4 seconds at most.

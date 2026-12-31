@@ -10,7 +10,7 @@ use ld_core::model::Subject;
 use ld_core::text::counted;
 use ld_core::{Code, LdError, Result};
 use ld_ipc::broker::{self, Action, AdapterChange, RemoveRules, Rule, program_path_ok};
-use ld_ipc::guard::{Answer, Call, Config, Request, Response};
+use ld_ipc::guard::{Answer, Call, Config, HEALTH_NAME, Request, Response};
 use ld_ipc::{MAJOR, recv, send};
 use ld_win::net::{self, AdapterKind};
 use ld_win::pipe::{self, Pipe};
@@ -18,7 +18,7 @@ use ld_win::registry::install_number;
 use ld_win::service::{self, Status};
 use ld_win::system::now;
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, ToSocketAddrs};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -87,6 +87,42 @@ pub fn status() -> GuardStatus {
         Ok(Answer::Status(s)) => s,
         _ => GuardStatus { installed: service::status(service::GUARD) != Status::Missing, ..GuardStatus::default() },
     }
+}
+
+/// What the guard says about itself, checked against what really happens on this PC.
+pub fn status_checked(s: &Shared) -> GuardStatus {
+    let mut g = status();
+    g.broken = if s.settings().websites { not_blocking(&g) } else { None };
+    g
+}
+
+/// Why no website is refused although blocking is on, in one sentence for the person.
+fn not_blocking(g: &GuardStatus) -> Option<String> {
+    if !g.installed || g.aside.is_some() || g.paused_until.is_some() || service::status(service::GUARD) == Status::Changing {
+        return None;
+    }
+    if !g.running || !g.websites {
+        return Some("LinkDeck's guard is not running, so no website is refused.".into());
+    }
+    if g.broken.is_some() {
+        return g.broken.clone();
+    }
+    // The settings are right. The last word has Windows itself: does a lookup arrive at the guard?
+    let arrives = || (HEALTH_NAME, 0).to_socket_addrs().is_ok_and(|mut a| a.any(|a| a.ip().is_loopback()));
+    if net::primary().is_none() || arrives() {
+        return None;
+    }
+    std::thread::sleep(Duration::from_secs(1));
+    (!arrives()).then(|| "Windows does not pass website lookups to LinkDeck. A VPN or a rule of your company can be the reason.".into())
+}
+
+/// Brings website blocking back. The helper service asks the person only about what they did not allow before.
+pub fn block_again(s: &Shared) -> Result<()> {
+    if service::status(service::GUARD) != Status::Running {
+        broker(Action::Guard { on: true })?;
+    }
+    configure(s)?;
+    send_names_to_guard()
 }
 
 // ---- Settings that reach the guard -------------------------------------------------------------
@@ -366,7 +402,7 @@ pub fn list(s: &Shared) -> Result<Reply> {
             Row { id: r.id, kind: kind(&r.target).into(), target: target.clone(), expires_at: r.expires_at }
         })
         .collect();
-    Ok(Reply::Blocks { rules, guard: status() })
+    Ok(Reply::Blocks { rules, guard: status_checked(s) })
 }
 
 pub fn pause(s: &Shared, seconds: u64) -> Result<Reply> {
@@ -545,7 +581,7 @@ static FOLLOWING: AtomicBool = AtomicBool::new(false);
 pub fn follow_guard(s: &Arc<Shared>) {
     announce(s, None);
     let x = s.settings();
-    if !(x.traffic || x.bad_networks) || FOLLOWING.swap(true, Ordering::SeqCst) {
+    if !(x.traffic || x.bad_networks) || s.careful || FOLLOWING.swap(true, Ordering::SeqCst) {
         return;
     }
     let s = s.clone();

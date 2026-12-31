@@ -253,6 +253,7 @@ pub fn text(r: &Reply, now: i64) -> String {
             });
             t.extend(guard.paused_until.map(|u| format!("Paused until {}", ld_win::system::local_text_inside(u))));
             t.extend(guard.aside.clone());
+            t.extend(guard.broken.as_ref().map(|why| format!("Website blocking is not working. {why}\nTo repair it, run: ld fix internet")));
             t.join("\n")
         }
         Reply::Drivers(l) if l.is_empty() => "No driver has ten hours of use yet. LinkDeck compares versions once there is enough to go by.".into(),

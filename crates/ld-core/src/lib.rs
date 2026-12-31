@@ -6,6 +6,7 @@ pub mod blocklist;
 pub mod bluetooth;
 pub mod caps;
 pub mod command;
+pub mod crash;
 pub mod error;
 pub mod ethernet;
 pub mod hardware;

@@ -4,6 +4,7 @@
 
 pub mod audio;
 pub mod bt;
+pub mod crash;
 pub mod details;
 pub mod etw;
 pub mod eventlog;

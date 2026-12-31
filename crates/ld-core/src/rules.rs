@@ -24,6 +24,7 @@ pub enum StepKind {
     CheckCable,
     AllowOwnRule,
     BlockForAnHour,
+    BlockAgain,
 }
 
 impl StepKind {
@@ -46,12 +47,14 @@ impl StepKind {
             Self::CheckCable => "Reseat the plug, then try another cable or port",
             Self::AllowOwnRule => "Allow it in LinkDeck",
             Self::BlockForAnHour => "Block the program for an hour",
+            Self::BlockAgain => "Send website lookups through LinkDeck again",
         }
     }
 
-    /// Steps that cut a connection, restart a radio or need admin rights ask first.
+    /// Steps that cut a connection, restart a radio or need admin rights ask first. Bringing website blocking
+    /// back is what the person chose already, and the helper service asks about anything new.
     pub fn asks_first(self) -> bool {
-        !matches!(self, Self::ClearNameCache | Self::LowLatencyOn | Self::RetryBluetooth | Self::OpenSignInPage | Self::CopyNoteForIt)
+        !matches!(self, Self::ClearNameCache | Self::LowLatencyOn | Self::RetryBluetooth | Self::OpenSignInPage | Self::CopyNoteForIt | Self::BlockAgain)
     }
 
     pub fn undoable(self) -> bool {
@@ -81,6 +84,7 @@ pub enum RuleId {
     SlowCable,
     OurOwnBlock,
     BusyProgram,
+    NotBlocking,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,7 +98,7 @@ pub enum Area {
 impl RuleId {
     pub fn area(self) -> Area {
         match self {
-            Self::NoInternet | Self::SignInWaiting | Self::OurOwnBlock | Self::BusyProgram => Area::Internet,
+            Self::NoInternet | Self::SignInWaiting | Self::OurOwnBlock | Self::BusyProgram | Self::NotBlocking => Area::Internet,
             Self::WifiMissing | Self::WorkSignInBlocked | Self::RadioClash | Self::LagCycle | Self::WorseDriver => Area::Wifi,
             Self::BluetoothStuck | Self::MuffledHeadset => Area::Bluetooth,
             Self::SlowCable => Area::Ethernet,
@@ -162,6 +166,8 @@ pub struct Facts {
     /// The program, and its share of the traffic in percent, while the delay is high.
     pub busy_program: Option<(String, u8)>,
     pub lag_high: bool,
+    /// Why no website is refused although blocking is on.
+    pub not_blocking: Option<String>,
 }
 
 /// Runs every rule. LinkDeck's own block comes first, because it is the cheapest to rule out.
@@ -208,6 +214,9 @@ pub fn diagnose(f: &Facts) -> Vec<Finding> {
             add(R::NoInternet, None, "Connected, but no internet", cause.into(), &[S::RenewAddress, S::Reconnect]);
         }
         _ => {}
+    }
+    if let Some(why) = &f.not_blocking {
+        add(R::NotBlocking, None, "Website blocking is not working", why.clone(), &[S::BlockAgain]);
     }
     if f.work_sign_in_mschapv2 && f.blocks_mschapv2 && f.work_sign_in_failures >= 2 {
         add(
@@ -335,6 +344,7 @@ mod tests {
         assert_eq!(only(Facts { slow_cable: Some((id(), "slow".into())), ..Facts::default() }).rule, RuleId::SlowCable);
         assert_eq!(only(Facts { own_block: Some(("a".into(), "b".into())), ..Facts::default() }).rule, RuleId::OurOwnBlock);
         assert_eq!(only(Facts { busy_program: Some((r"C:\up.exe".into(), 90)), lag_high: true, ..Facts::default() }).rule, RuleId::BusyProgram);
+        assert_eq!(only(Facts { not_blocking: Some("why".into()), ..Facts::default() }).steps, [StepKind::BlockAgain]);
     }
 
     #[test]

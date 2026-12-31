@@ -283,6 +283,8 @@ pub struct GuardStatus {
     pub paused_until: Option<i64>,
     /// Why website blocking steps aside right now, such as a VPN.
     pub aside: Option<String>,
+    /// Why nothing is refused although website blocking is on. That is a fault.
+    pub broken: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

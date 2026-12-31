@@ -5,6 +5,7 @@ use super::*;
 use crate::desk::What;
 use ld_core::blocklist::ListSize;
 use ld_core::command::{BlockTarget, Connection, GuardStatus, Reply, Rule};
+use ld_core::rules::RuleId;
 use ld_core::text::{human_bytes, human_rates};
 use ld_core::traffic::{ProgramRate, short_name};
 use ld_win::system::local_text_inside;
@@ -165,6 +166,7 @@ fn rules_view(d: &Desk, to: &To, rules: &[Rule], guard: &GuardStatus) -> View {
     if let Some(why) = &guard.aside {
         all.push(empty(d, INFO, "Website blocking steps aside", why, None));
     }
+    all.extend(d.state.faults.iter().find(|f| f.rule == RuleId::NotBlocking).map(|f| fault_card(d, to, f, true)));
     let wanted = target(d.field("block"));
     let block = wanted.map_or(Msg::Nothing, |target| Msg::Do("block".into(), Command::Block { target, seconds: None }));
     let ready = !matches!(block, Msg::Nothing);

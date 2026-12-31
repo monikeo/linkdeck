@@ -28,6 +28,8 @@ pub struct MenuState {
 
 pub struct Shared {
     pub folder: PathBuf,
+    /// The agent crashed several times in a row. Until the next start it does nothing by itself.
+    pub careful: bool,
     pub caps: Caps,
     pub wlan: Option<Arc<Wlan>>,
     pub menu: Mutex<MenuState>,
@@ -59,7 +61,7 @@ pub struct Shared {
 
 impl Shared {
     pub fn open(tx: Sender<Msg>) -> Result<Arc<Self>> {
-        let folder = ld_store::folder();
+        let folder = ld_core::crash::folder();
         let store = Store::open(&folder)?;
         let listeners: Arc<Mutex<Vec<Sender<WlanEvent>>>> = Arc::default();
         let (l, t) = (listeners.clone(), tx.clone());
@@ -71,6 +73,7 @@ impl Shared {
         .ok()
         .map(Arc::new);
         Ok(Arc::new(Self {
+            careful: ld_win::crash::start_carefully("agent", &folder),
             caps: ld_win::features::detect(wlan.as_deref()),
             settings: Mutex::new(Settings::load(&folder)),
             store: Mutex::new(store),

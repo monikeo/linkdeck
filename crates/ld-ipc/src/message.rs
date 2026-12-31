@@ -7,7 +7,7 @@ use ld_core::{LdError, Result};
 use serde::{Deserialize, Serialize};
 
 /// A different major number cannot talk. A newer minor number only adds messages.
-pub const MAJOR: u16 = 1;
+pub const MAJOR: u16 = 2;
 pub const MINOR: u16 = 0;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

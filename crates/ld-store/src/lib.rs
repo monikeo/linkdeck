@@ -13,7 +13,7 @@ use ld_core::rules::DriverChange;
 use ld_core::traffic::Bytes;
 use ld_core::{Code, LdError, Result};
 use rusqlite::{Connection, OptionalExtension, Row, params};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 const SCHEMA: &str = include_str!("schema.sql");
 const VERSION: i64 = 1;
@@ -92,14 +92,6 @@ fn join_target(kind: i64, text: String) -> BlockTarget {
     }
 }
 
-/// `%LOCALAPPDATA%\LinkDeck`, or the folder in `LINKDECK_DATA` for tests and portable use.
-pub fn folder() -> PathBuf {
-    match (std::env::var_os("LINKDECK_DATA"), std::env::var_os("LOCALAPPDATA")) {
-        (Some(f), _) => f.into(),
-        (None, Some(l)) => PathBuf::from(l).join("LinkDeck"),
-        _ => std::env::temp_dir().join("LinkDeck"),
-    }
-}
 
 impl Store {
     pub fn open(folder: &Path) -> Result<Self> {

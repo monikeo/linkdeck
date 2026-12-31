@@ -13,25 +13,32 @@ use ld_core::command::GuardStatus;
 use ld_core::rules::Reach;
 use ld_core::traffic::Seen;
 use ld_core::{Code, LdError, Result};
+use ld_ipc::broker::{self, Action, AdapterChange};
 use ld_ipc::guard::{Answer, Call, Config, Request, Response};
 use ld_ipc::{MAJOR, recv, send};
 use ld_win::etw::Trace;
 use ld_win::net::{self, Adapter, AdapterKind};
-use ld_win::pipe::Pipe;
+use ld_win::pipe::{self, Pipe};
 use ld_win::process::NameCache;
 use ld_win::system::now;
-use ld_win::{http, netcfg};
+use ld_win::{http, netcfg, service};
 use lists::Lists;
 use resolver::{Place, Resolver};
 use server::Server;
 use std::net::{IpAddr, SocketAddr, SocketAddrV6};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use traffic::{Batch, Traffic};
 
 const FILE: &str = "guard.toml";
+/// Where Windows asks for names. Only the guard on this port is in use, so only that one repairs anything.
+pub const PORT: u16 = 53;
+/// A program that undoes the repair this often in an hour means it. Then the person decides.
+const REPAIRS: usize = 3;
+const HOUR: Duration = Duration::from_secs(3600);
 
 pub struct Guard {
     folder: PathBuf,
@@ -42,13 +49,18 @@ pub struct Guard {
     trace: Mutex<Option<Trace>>,
     traffic: Arc<Traffic>,
     lists: Mutex<Lists>,
+    /// When lookups were sent here again lately.
+    repairs: Mutex<Vec<Instant>>,
     look: Sender<()>,
     wake_lists: Sender<()>,
+    /// The last try to fetch a list failed, so another network is a reason to try again.
+    list_missing: AtomicBool,
 }
 
 struct Running {
     _server: Server,
-    _watch: Option<net::Watch>,
+    _network: Option<net::Watch>,
+    _settings: Option<netcfg::Watch>,
 }
 
 impl Guard {
@@ -65,8 +77,10 @@ impl Guard {
             trace: Mutex::default(),
             traffic: Arc::default(),
             lists: Mutex::new(Lists { folder: folder.into(), fetch: Box::new(http::get) }),
+            repairs: Mutex::default(),
             look,
             wake_lists,
+            list_missing: AtomicBool::new(false),
         });
         for (name, job) in [("network", Self::follow_network as fn(&Self, Receiver<()>)), ("lists", Self::follow_lists)].into_iter().zip([looks, wakes]).map(|((n, j), r)| (n, (j, r))) {
             let guard = this.clone();
@@ -85,18 +99,22 @@ impl Guard {
         let mut current = self.config.lock().unwrap();
         self.names.set_own(&new.block, &new.allow);
         self.names.set_name_server(&new.name_server)?;
+        self.names.forget_answers();
 
         let mut server = self.server.lock().unwrap();
         match (new.websites, server.is_some()) {
             (true, false) => {
                 self.names.set_place(look_around());
                 let running = Server::start(self.port, self.names.clone()).map_err(port_taken)?;
-                let look = self.look.clone();
-                let watch = net::Watch::new(move || {
-                    let _ = look.send(());
-                })
-                .ok();
-                *server = Some(Running { _server: running, _watch: watch });
+                let changed = || {
+                    let look = self.look.clone();
+                    move || {
+                        let _ = look.send(());
+                    }
+                };
+                *server = Some(Running { _server: running, _network: net::Watch::new(changed()).ok(), _settings: netcfg::Watch::new(changed()).ok() });
+                // Something may have changed while the guard was not running.
+                changed()();
             }
             (false, true) => {
                 *server = None;
@@ -147,16 +165,57 @@ impl Guard {
             std::thread::sleep(Duration::from_millis(400));
             while changes.try_recv().is_ok() {}
             if self.server.lock().unwrap().is_some() {
-                self.names.set_place(look_around());
+                let moved = self.names.set_place(look_around());
+                self.repair();
+                if moved && self.list_missing.swap(false, Ordering::SeqCst) {
+                    let _ = self.wake_lists.send(());
+                }
             }
             // Without any name server, every lookup asks for this. Once every two seconds is enough.
             std::thread::sleep(Duration::from_millis(1600));
         }
     }
 
+    /// Adapters whose lookups go around the guard although it has nothing against them.
+    fn around(&self) -> Vec<Adapter> {
+        if self.port != PORT || self.names.aside().is_some() {
+            return vec![];
+        }
+        let ours = |a: &Adapter| a.up && matches!(a.kind, AdapterKind::Wifi | AdapterKind::Ethernet);
+        net::adapters().unwrap_or_default().into_iter().filter(|a| ours(a) && !netcfg::asks_this_pc(&a.name_servers)).collect()
+    }
+
+    /// Some programs put the network back to automatic, and blocking would then end without a word. The guard
+    /// sends lookups here again where the person had agreed to that. A server that somebody chose stays.
+    fn repair(&self) {
+        let lost: Vec<Adapter> = self.around().into_iter().filter(|a| netcfg::saved_name_servers(&a.guid).is_some() && !netcfg::other_server_chosen(&a.guid)).collect();
+        if lost.is_empty() || !may_repair(&mut self.repairs.lock().unwrap(), Instant::now()) {
+            return;
+        }
+        for a in lost {
+            // Trouble shows in the status, where the agent finds it.
+            let _ = ask_broker(Action::Adapter(AdapterChange::GuardNames { adapter: a.guid }));
+        }
+    }
+
+    /// Why nothing is refused here, in one sentence for the person.
+    fn broken(&self) -> Option<String> {
+        let a = self.around().into_iter().next()?;
+        Some(
+            if netcfg::saved_name_servers(&a.guid).is_none() {
+                "This connection is new, so its website lookups do not pass LinkDeck yet."
+            } else if netcfg::other_server_chosen(&a.guid) {
+                "Another name server was set for this connection, so website lookups go around LinkDeck."
+            } else {
+                "Another program keeps sending website lookups around LinkDeck."
+            }
+            .into(),
+        )
+    }
+
     /// Keeps the public list loaded and at most a day old.
     fn follow_lists(&self, wake: Receiver<()>) {
-        let mut wait = None;
+        let (mut wait, mut failed) = (None, 0);
         loop {
             let woken = match wait {
                 None => wake.recv().map_err(|_| RecvTimeoutError::Disconnected),
@@ -165,29 +224,42 @@ impl Guard {
             if woken == Err(RecvTimeoutError::Disconnected) {
                 return;
             }
-            wait = self.tend_list();
+            wait = match self.tend_list() {
+                Ok(next) => {
+                    failed = 0;
+                    next
+                }
+                Err(_) => {
+                    failed += 1;
+                    self.list_missing.store(true, Ordering::SeqCst);
+                    Some(retry(failed))
+                }
+            };
         }
     }
 
     /// Loads or updates what is due. Returns when to look again, or `None` when no list is in use.
-    fn tend_list(&self) -> Option<Duration> {
+    fn tend_list(&self) -> Result<Option<Duration>> {
         let lists = self.lists.lock().unwrap();
         let (size, allow) = {
             let c = self.config.lock().unwrap();
             (if c.websites { c.threats } else { ListSize::Off }, c.allow.clone())
         };
         if self.names.public_size() != size {
-            // The memory is free again as soon as the list is not used.
-            self.names.set_public(lists.load(size).unwrap_or_default(), size, &allow);
-        }
-        if lists.due(size)?.is_zero() {
-            match lists.update(size) {
-                Ok(Some(list)) => self.names.set_public(list, size, &allow),
-                Ok(None) => {}
-                Err(_) => return Some(Duration::from_secs(3600)),
+            match lists.load(size) {
+                Some(list) => self.names.set_public(list, size, &allow),
+                // The memory is free again as soon as no list is used.
+                None if size == ListSize::Off => self.names.set_public(NameList::default(), size, &allow),
+                // The list of another size stays in use until the new one is here.
+                None => {}
             }
         }
-        lists.due(size).map(|d| d + Duration::from_secs(60))
+        if lists.due(size) == Some(Duration::ZERO)
+            && let Some(list) = lists.update(size)?
+        {
+            self.names.set_public(list, size, &allow);
+        }
+        Ok(lists.due(size).map(|d| d + Duration::from_secs(60)))
     }
 
     fn update_lists(&self) -> Result<Answer> {
@@ -209,7 +281,9 @@ impl Guard {
 
     fn status(&self) -> GuardStatus {
         let websites = self.server.lock().unwrap().is_some();
+        let broken = if websites { self.broken() } else { None };
         GuardStatus {
+            broken,
             installed: true,
             running: true,
             traffic: self.trace.lock().unwrap().is_some(),
@@ -293,6 +367,34 @@ impl Guard {
         *self.trace.lock().unwrap() = None;
         self.names.set_public(NameList::default(), ListSize::Off, &[]);
     }
+}
+
+/// How long to wait before a list is fetched again after so many failures: 1, 5 and 25 minutes, then an hour.
+fn retry(failed: u32) -> Duration {
+    Duration::from_secs(60 * 5u64.pow(failed.clamp(1, 4) - 1)).min(HOUR)
+}
+
+/// Counts one more repair, unless there were too many in the last hour.
+fn may_repair(done: &mut Vec<Instant>, now: Instant) -> bool {
+    done.retain(|t| now.saturating_duration_since(*t) < HOUR);
+    let free = done.len() < REPAIRS;
+    if free {
+        done.push(now);
+    }
+    free
+}
+
+/// The guard has limited rights, so the broker changes name servers for it.
+fn ask_broker(action: Action) -> Result<broker::Answer> {
+    let lost = |_| LdError::new(Code::Windows, "The helper service did not answer.");
+    service::start(service::BROKER)?;
+    let mut p = pipe::connect(pipe::BROKER, Duration::from_secs(10)).map_err(lost)?;
+    if !p.owned_by_service() {
+        return Err(LdError::new(Code::Blocked, "Another program pretends to be the helper service."));
+    }
+    p.timeout = Some(Duration::from_secs(20));
+    send(&mut p, &broker::Request::new(action)).map_err(lost)?;
+    recv::<broker::Response>(&mut p).map_err(lost)?
 }
 
 fn port_taken(e: std::io::Error) -> LdError {
@@ -382,6 +484,57 @@ mod tests {
         assert!(e.message.contains("hotspot"));
         assert!(!g.status().websites);
         assert!(!f.join(FILE).exists(), "a setting that does not work is not kept");
+        g.stop();
+    }
+
+    #[test]
+    fn a_list_that_fails_is_tried_again_soon_and_then_less_often() {
+        assert_eq!([1, 2, 3, 4, 50].map(|n| retry(n).as_secs() / 60), [1, 5, 25, 60, 60]);
+    }
+
+    #[test]
+    fn the_old_list_stays_until_the_new_one_is_here() {
+        let f = folder("sizes");
+        let g = Guard::start(&f, 0).unwrap();
+        let answer = Arc::new(Mutex::new(None));
+        let next = answer.clone();
+        g.lists.lock().unwrap().fetch = Box::new(move |_, _, _| next.lock().unwrap().take().ok_or_else(|| LdError::new(Code::Windows, "offline")));
+        let put = |site: &str| {
+            let body = (0..12_000).map(|i| format!("{site}{i}.example\n")).collect::<String>().into_bytes();
+            *answer.lock().unwrap() = Some(http::Download::New { body, etag: None });
+        };
+        let want = |threats| *g.config.lock().unwrap() = Config { websites: true, threats, ..Default::default() };
+        put("small");
+        want(ListSize::Mini);
+        assert!(g.tend_list().unwrap().is_some());
+        want(ListSize::Full);
+        assert!(g.tend_list().is_err(), "offline");
+        assert!(g.names.blocked_by("small7.example").is_some(), "the smaller list still protects");
+        put("full");
+        g.tend_list().unwrap();
+        assert!(g.names.blocked_by("full7.example").is_some() && g.names.blocked_by("small7.example").is_none());
+        want(ListSize::Off);
+        assert_eq!(g.tend_list().unwrap(), None);
+        assert_eq!(g.names.names_loaded(), 0);
+        g.stop();
+        std::fs::remove_dir_all(&f).unwrap();
+    }
+
+    #[test]
+    fn a_repair_gives_up_after_three_times_in_an_hour() {
+        let (mut done, start) = (vec![], Instant::now());
+        let at = |minutes: u64| start + Duration::from_secs(60 * minutes);
+        assert!((0..3).all(|m| may_repair(&mut done, at(m))));
+        assert!(!may_repair(&mut done, at(3)) && !may_repair(&mut done, at(59)));
+        assert!(may_repair(&mut done, at(60)), "an hour after the first one");
+        assert!(!may_repair(&mut done, at(60)));
+    }
+
+    #[test]
+    fn only_the_guard_in_use_repairs_anything() {
+        let f = folder("repair");
+        let g = Guard::start(&f, 0).unwrap();
+        assert!(g.around().is_empty() && g.broken().is_none());
         g.stop();
     }
 

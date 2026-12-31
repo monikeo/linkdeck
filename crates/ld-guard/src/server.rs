@@ -297,9 +297,27 @@ mod tests {
     fn a_silent_name_server_is_skipped_and_failure_is_said() {
         let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
         let (server, _) = started(vec![silent.local_addr().unwrap(), upstream()]);
+        let from = Instant::now();
         assert_eq!(resolved(server.addresses[0], &ask(4, "good.example", 1))[3] & 0xF, 0);
+        assert!(from.elapsed() < Duration::from_millis(1200), "the second one was asked early: {:?}", from.elapsed());
         let (server, _) = started(vec![]);
         assert_eq!(lookup(server.addresses[0], &ask(5, "good.example", 1))[3] & 0xF, 2);
+    }
+
+    #[test]
+    fn a_server_that_cannot_help_is_not_the_last_word() {
+        let useless = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let at = useless.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let mut b = [0; 1500];
+            while let Ok((n, from)) = useless.recv_from(&mut b) {
+                let _ = useless.send_to(&message::failed(&b[..n], &question(&b[..n]).unwrap()), from);
+            }
+        });
+        let (server, _) = started(vec![at, upstream()]);
+        assert_eq!(resolved(server.addresses[0], &ask(7, "good.example", 1))[3] & 0xF, 0);
+        let (server, _) = started(vec![at]);
+        assert_eq!(lookup(server.addresses[0], &ask(8, "good.example", 1))[3] & 0xF, 2, "alone, its answer counts");
     }
 
     #[test]

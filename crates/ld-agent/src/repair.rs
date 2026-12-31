@@ -61,6 +61,9 @@ pub fn quick_facts(s: &Shared, state: &State, drops: (u32, u32)) -> Facts {
         let why = slow_link(a.link_mbps, ld_core::ethernet::speed_from_name(&a.description))?;
         Some((DeviceId(format!("eth:{}", a.guid)), why))
     });
+    if s.settings().websites {
+        f.not_blocking = services::status_checked(s).broken;
+    }
     if let Some((what, rule, at)) = s.own_block.lock().unwrap().as_ref()
         && now() - at < 600 {
             f.own_block = Some((what.clone(), rule.clone()));
@@ -174,7 +177,14 @@ impl Work<'_> {
     fn act(&mut self) -> Result<()> {
         let s = self.s;
         match self.kind {
-            StepKind::ClearNameCache => services::broker(Action::Adapter(AdapterChange::ClearNames)).map(|_| ()),
+            StepKind::ClearNameCache => {
+                if s.settings().websites {
+                    // The guard remembers answers too, and forgets them with every new set of rules.
+                    services::configure(s)?;
+                }
+                services::broker(Action::Adapter(AdapterChange::ClearNames)).map(|_| ())
+            }
+            StepKind::BlockAgain => services::block_again(s),
             StepKind::RenewAddress => net::renew(net::primary().ok_or_else(offline)?.index),
             StepKind::Reconnect => {
                 let name = net::wifi_name().ok_or_else(offline)?;

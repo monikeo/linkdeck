@@ -165,14 +165,15 @@ impl Link {
     fn run(&'static self) {
         let mut launch = true;
         loop {
-            let why = match self.connect(launch) {
+            // After a crash the agent is back within half a second.
+            let (why, wait) = match self.connect(launch) {
                 Ok(c) => {
                     self.talk(c.into_stream());
-                    "LinkDeck's background program was closed.".to_string()
+                    ("LinkDeck's background program was closed.".to_string(), Duration::from_millis(500))
                 }
-                Err(e) => e.message,
+                Err(e) => (e.message, Duration::from_secs(3)),
             };
-            launch = self.lost(why);
+            launch = self.lost(why, wait);
         }
     }
 
@@ -252,7 +253,7 @@ impl Link {
     }
 
     /// Tells everyone, and waits until trying again makes sense. Returns whether to start the agent.
-    fn lost(&self, why: String) -> bool {
+    fn lost(&self, why: String, wait: Duration) -> bool {
         let mut i = self.lock();
         (i.up, i.out, i.subscribed) = (Up::Lost(why), None, false);
         i.early.clear();
@@ -269,7 +270,7 @@ impl Link {
             }
             if i.windows.values().any(|w| w.seen) {
                 // Somebody looks at the message, so notice soon when the agent is back.
-                let (now, time) = self.changed.wait_timeout_while(i, Duration::from_secs(3), |i| !i.launch).unwrap();
+                let (now, time) = self.changed.wait_timeout_while(i, wait, |i| !i.launch).unwrap();
                 i = now;
                 if time.timed_out() {
                     return false;

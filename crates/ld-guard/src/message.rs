@@ -108,6 +108,36 @@ pub fn is_cut_short(r: &[u8]) -> bool {
     r.get(2).is_some_and(|b| b & 2 != 0)
 }
 
+/// The server could not or would not find out. Another one may know.
+pub fn is_no_help(r: &[u8]) -> bool {
+    r.get(3).is_some_and(|b| matches!(b & 0xF, 2 | 5))
+}
+
+/// What makes two questions the same: everything but the ID and capital letters in the name.
+pub fn key(query: &[u8], q: &Question) -> Vec<u8> {
+    let mut k = query[2..].to_vec();
+    // Without the kind and class at the end, because 65 is a kind there and no letter.
+    k[HEAD - 2..q.end - 6].make_ascii_lowercase();
+    k
+}
+
+/// How many seconds this answer may be used again. `None` for one without records, or that says so itself.
+pub fn lifetime(r: &[u8], q: &Question) -> Option<u32> {
+    let count = [6, 8, 10].into_iter().map(|at| usize::from(word(r, at).unwrap_or(0))).sum();
+    let all = records(r, q, count);
+    let sound = r[3] & 0xF == 0 && !is_cut_short(r) && word(r, 6) != Some(0) && all.len() == count;
+    all.iter().filter(|x| x.0 != 41).map(|x| seconds(r, x.1)).min().filter(|s| sound && *s > 0)
+}
+
+/// An answer from before, for the same question now: with its ID and its spelling, and `age` seconds older.
+pub fn again(r: &[u8], q: &Question, query: &[u8], age: u32) -> Vec<u8> {
+    let mut r = r.to_vec();
+    r[..2].copy_from_slice(&query[..2]);
+    r[HEAD..q.end].copy_from_slice(&query[HEAD..q.end]);
+    change_lives(&mut r, q, |left| left.saturating_sub(age));
+    r
+}
+
 /// Kind, start and size of the first `count` records after the question. The start is behind the record's name:
 /// kind, class, time to live and size take 10 bytes there, and then the data begins.
 fn records(r: &[u8], q: &Question, count: usize) -> Vec<(u16, usize, usize)> {
@@ -147,17 +177,26 @@ pub fn addresses(r: &[u8], q: &Question) -> Vec<IpAddr> {
     records(r, q, word(r, 6).unwrap_or(0).into()).into_iter().filter_map(address).collect()
 }
 
-/// Tells Windows to forget this answer after ten seconds. For a site on a list that is let through for now:
-/// otherwise it would stay open long after a pause or a VPN has ended.
-pub fn forget_soon(r: &mut [u8], q: &Question) {
+/// The time to live of the record at `at`.
+fn seconds(r: &[u8], at: usize) -> u32 {
+    u32::from_be_bytes([r[at + 4], r[at + 5], r[at + 6], r[at + 7]])
+}
+
+fn change_lives(r: &mut [u8], q: &Question, new: impl Fn(u32) -> u32) {
     let count = [6, 8, 10].into_iter().map(|at| usize::from(word(r, at).unwrap_or(0))).sum();
     for (kind, at, _) in records(r, q, count) {
         // Type 41 is no real record, and keeps flags in this place.
         if kind != 41 {
-            let left = u32::from_be_bytes([r[at + 4], r[at + 5], r[at + 6], r[at + 7]]);
-            r[at + 4..at + 8].copy_from_slice(&left.min(10).to_be_bytes());
+            let left = new(seconds(r, at));
+            r[at + 4..at + 8].copy_from_slice(&left.to_be_bytes());
         }
     }
+}
+
+/// Tells Windows to forget this answer after ten seconds. For a site on a list that is let through for now:
+/// otherwise it would stay open long after a pause or a VPN has ended.
+pub fn forget_soon(r: &mut [u8], q: &Question) {
+    change_lives(r, q, |left| left.min(10));
 }
 
 #[cfg(test)]
@@ -248,6 +287,26 @@ pub mod tests {
     }
 
     #[test]
+    fn an_answer_can_be_used_again() {
+        let (first, second) = (ask(1, "a.Example", 65), ask(9, "A.example", 65));
+        let (q, p) = (question(&first).unwrap(), question(&second).unwrap());
+        assert_eq!(key(&first, &q), key(&second, &p));
+        assert_ne!(key(&first, &q), key(&ask(1, "a.example", 97), &q), "65 is a kind here and no letter");
+        assert_ne!(key(&first, &q), key(&ask(1, "b.example", 65), &q));
+
+        let r = reply(&first, &["192.0.2.1".parse().unwrap()]);
+        assert_eq!(lifetime(&r, &q), Some(60));
+        let later = again(&r, &p, &second, 45);
+        assert!(answers(&later, [0, 9], &second, &p) && later[HEAD..p.end] == second[HEAD..p.end]);
+        assert_eq!((lifetime(&later, &p), addresses(&later, &p)), (Some(15), addresses(&r, &q)));
+
+        for useless in [refuse(&first, &q), failed(&first, &q), too_long(&first, &q), healthy(&first, &q), reply(&first, &[]), r[..r.len() - 1].to_vec()] {
+            assert_eq!(lifetime(&useless, &q), None);
+        }
+        assert!(is_no_help(&failed(&first, &q)) && !is_no_help(&refuse(&first, &q)) && !is_no_help(&r));
+    }
+
+    #[test]
     fn broken_messages_are_refused() {
         let good = ask(1, "a.example", 1);
         for cut in 0..good.len() {
@@ -293,11 +352,13 @@ pub mod tests {
             let _ = is_cut_short(&m);
             if let Some(q) = question(&m) {
                 assert!(q.name.len() <= 255 && q.end <= m.len());
-                let _ = (room(&m, &q), refuse(&m, &q), healthy(&m, &q), failed(&m, &q), too_long(&m, &q));
+                let _ = (room(&m, &q), refuse(&m, &q), healthy(&m, &q), failed(&m, &q), too_long(&m, &q), key(&m, &q));
             }
             // Damaged answers are read against the sound question they claim to answer.
             let q = question(&base).unwrap();
-            let _ = answers(&m, [0, 1], &base, &q);
+            if answers(&m, [0, 1], &base, &q) {
+                let _ = (lifetime(&m, &q), again(&m, &q, &base, 5));
+            }
             assert!(addresses(&m, &q).len() <= 64);
             forget_soon(&mut m, &q);
         }

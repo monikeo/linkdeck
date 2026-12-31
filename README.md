@@ -16,6 +16,7 @@ Wi-Fi, Bluetooth, USB, Ethernet, sound, traffic and blocking in one place on Win
 - **Traffic:** what each program sends and receives now and in the last 30 days, with a warning for unsigned newcomers.
 - **Blocking:** programs, addresses, websites, and public lists of scam and malware sites.
 - **Health:** faults with their cause and a Fix button, a journal of driver changes, and undo.
+- **Repairs itself:** website blocking that another program switched off comes back, and so does LinkDeck after a crash.
 - **Displays, mobile data, cameras, NFC, USB4 and card readers** are listed with their details.
 
 Everything works from the window, from the flyout beside the clock (Win + Shift + K), and from the command line:
@@ -76,8 +77,10 @@ Measured on 30 December 2026 with the release build, 50 made-up devices, and a l
 | Work of a hidden window | none | 0 ms in 8 seconds |
 | Answer time while scrolling, 20 changes a second | 16.7 ms | Calm: 1.5 ms for 99 of 100, 0 of 390 later than one frame. Busy: 8.5 ms, 1 of 383 |
 | Background program, memory | 10 MB | 4.6 MB |
-| Background program, processor while idle | 0.02% | under 0.001%, with 58 to 102 wake-ups a minute |
+| Background program, processor while idle | 0.02% | under 0.001%, with 0 to 102 wake-ups a minute, depending on what Windows reports |
 | Guard, while it counts traffic and answers lookups | none | 5.3 to 5.5 MB of memory, 31 to 47 ms of processor time in 10 seconds |
+| Website lookup through the guard | none | A new name costs 0.4 ms on top of the name server's own time. A repeated one takes 0.14 ms |
+| Website lookup while the first name server is silent | none | 0.3 seconds for the first three, then as usual |
 
 Windows also sets aside more memory than is in use: 80 MB for the flyout and 108 MB for the large window. The first start meets its goal on a calm PC and misses it on a busy one, because most of that time goes into loading the toolkit. LinkDeck gets the flyout ready as soon as the pointer reaches its icon beside the clock, so a click often finds it ready. After signing in, the first press of Win + Shift + K has to wait.
 
@@ -92,8 +95,8 @@ Display scaling at 100, 150 and 200%, text size at 200%, a contrast theme, and a
 - Windows 10, ARM64 PCs, and more than one model of Wi-Fi and Bluetooth radio
 - An Ethernet cable, a mobile data modem, NFC, a USB4 device and a wireless display: the test PC has none of them
 - The release files in daily use. GitHub builds them with Microsoft's compiler tools, and the tests described here used a build made with the GNU ones
-- The public block lists on a PC with the two services installed, because they have to be downloaded first
-- The two services in daily use. Installing, updating, counting traffic per program, blocking programs, addresses and websites, crashes of the guard, and uninstalling were tried on the test PC, for a few minutes each time
+- The two services over a longer time. Website blocking with a public list of 259,427 names has run on the test PC since 31 December 2026. Installing, updating, counting traffic per program, blocking programs, addresses and websites, crashes of the guard, and uninstalling were tried for a few minutes each time
+- Bringing website blocking back while the guard runs. After its start it was seen on the test PC. That the guard hears of such a change while it runs is only covered by an automatic test
 - The Mica background, because the test PC has transparency effects turned off
 - Seven days without a restart
 

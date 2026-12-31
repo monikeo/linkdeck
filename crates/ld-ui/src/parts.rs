@@ -4,6 +4,7 @@
 use crate::desk::{Mood, Confirm, Desk, Msg, To, What, Width};
 use crate::link::Up;
 use ld_core::command::{Command, Reply};
+use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use windows_reactor::*;
 
@@ -100,8 +101,22 @@ pub fn section(name: &str, content: View) -> View {
     v(stack(S, vec![v(strong(name).automation_heading_level(AutomationHeadingLevel::Level2)), content]))
 }
 
+/// The toolkit ends the program when two rows have the same key, and Windows does report equal rows: a
+/// program may open one port twice. Every repeat gets its number, after a character that no key contains.
+fn unique(mut keys: Vec<String>) -> Vec<String> {
+    let mut seen: HashMap<String, u32> = HashMap::with_capacity(keys.len());
+    for k in &mut keys {
+        let n = seen.entry(k.clone()).and_modify(|n| *n += 1).or_default();
+        if *n > 0 {
+            *k = format!("{k}\0{n}");
+        }
+    }
+    keys
+}
+
 /// A card that makes only the rows on screen, for lists that can grow long.
 pub fn long_card(keys: Vec<String>, row: impl Fn(usize) -> View + 'static) -> View {
+    let keys = unique(keys);
     let mut h = DefaultHasher::new();
     keys.hash(&mut h);
     let len = keys.len();
@@ -421,5 +436,14 @@ mod tests {
         assert!(!fit(&traffic, 2.0, 400.0 - 2.0 * L));
         assert!(fit(&traffic, 2.0, 800.0 - 2.0 * L));
         assert!(fit(&["By type", "By port"], 2.0, 400.0 - 2.0 * L));
+    }
+
+    #[test]
+    fn equal_rows_get_different_keys() {
+        let all = |k: &[&str]| unique(k.iter().map(ToString::to_string).collect());
+        assert_eq!(all(&["UDP:5353", "TCP:80"]), ["UDP:5353", "TCP:80"], "a key of its own stays as it is");
+        let k = all(&["UDP:5353", "TCP:80", "UDP:5353", "UDP:5353"]);
+        assert_eq!(k.iter().collect::<std::collections::HashSet<_>>().len(), 4);
+        assert_eq!(k[0], "UDP:5353", "the first row stays where it is when a second one comes");
     }
 }

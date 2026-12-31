@@ -17,20 +17,48 @@ mod undo;
 mod wifi;
 
 use engine::Msg;
-use ld_core::Result;
 use ld_core::command::Command;
+use ld_core::{Code, Result, crash};
+use ld_win::pipe::{Access, Listener, agent_name};
 use ld_win::tray::{self, Menu, TrayEvent};
 use shared::Shared;
 use std::sync::mpsc::channel;
+use std::time::{Duration, Instant};
 
 const PAUSE_SECONDS: u64 = 600;
+const AFTER_CRASH: &str = "--after-crash";
+
+/// Claiming the pipe first also makes sure that only one agent runs per session. After a crash, the old one
+/// can hold it for some seconds more, while Windows writes its own report.
+fn claim(patience: Duration) -> Result<Listener> {
+    let end = Instant::now() + patience;
+    loop {
+        match Listener::bind(&agent_name(), Access::ThisLogon) {
+            Err(e) if e.code == Code::Busy && Instant::now() < end => std::thread::sleep(Duration::from_millis(100)),
+            r => return r,
+        }
+    }
+}
+
+/// Runs in the agent that has just crashed.
+fn come_back(crashes: usize) {
+    if crashes <= crash::RESTARTS
+        && let Ok(me) = std::env::current_exe()
+    {
+        let _ = std::process::Command::new(me).args(["--background", AFTER_CRASH]).spawn();
+    }
+}
 
 fn start() -> Result<()> {
-    // Claiming the pipe first also makes sure that only one agent runs per session.
-    let listener = ld_win::pipe::Listener::bind(&ld_win::pipe::agent_name(), ld_win::pipe::Access::ThisLogon)?;
+    let after_crash = std::env::args().any(|a| a == AFTER_CRASH);
+    let listener = claim(Duration::from_secs(if after_crash { 30 } else { 0 }))?;
     let (tx, rx) = channel();
     let shared = Shared::open(tx.clone())?;
-    shared.log("started");
+    shared.log(match (after_crash, shared.careful) {
+        (true, _) => "started again after a crash",
+        (_, true) => "started carefully after several crashes",
+        _ => "started",
+    });
     server::start(listener, tx.clone());
 
     let (s, look) = (shared.clone(), shared.clone());
@@ -74,10 +102,11 @@ fn start() -> Result<()> {
 }
 
 fn main() {
+    ld_win::crash::watch("agent", Some(crash::folder()), come_back);
     ld_win::taskbar::one_app();
     if let Err(e) = start() {
         // There is no console and maybe no tray yet, so the reason goes to the log and the exit code.
-        log::write(&ld_store::folder(), &format!("not started: {}", e.message));
+        log::write(&crash::folder(), &format!("not started: {}", e.message));
         std::process::exit(e.code.exit_code());
     }
 }

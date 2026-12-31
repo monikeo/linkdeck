@@ -11,7 +11,7 @@ use ld_core::{Code, LdError, Result};
 use ld_ipc::broker::Action;
 use ld_win::system::{self, Signal};
 use ld_win::usb::{self, Driver, Eject, UsbDevice};
-use ld_win::{audio, bt, eventlog, features, hotspot, net, process, radio};
+use ld_win::{audio, bt, eventlog, features, hotspot, net, netcfg, process, radio};
 use std::collections::HashSet;
 use std::os::windows::process::CommandExt;
 use std::sync::atomic::Ordering;
@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 pub struct Watchers {
     _bluetooth: Option<bt::Watcher>,
     _network: Option<net::Watch>,
+    _settings: Option<netcfg::Watch>,
     _usb: Option<usb::Watch>,
     _radio: Option<radio::Watch>,
     _sound: Option<usb::Watch>,
@@ -38,7 +39,7 @@ pub fn watch(s: &Arc<Shared>) -> Watchers {
         }
     };
     let note = |what: &str, e: LdError| s.log(&format!("no notices for {what}: {}", e.message));
-    let (b, p, r) = (s.sender(), s.sender(), s.sender());
+    let (b, p, r, a) = (s.sender(), s.sender(), s.sender(), s.sender());
     if let Err(e) = system::on_power(move |awake| {
         let _ = p.send(Msg::Power(awake));
     }) {
@@ -54,6 +55,11 @@ pub fn watch(s: &Arc<Shared>) -> Watchers {
         })
         .ok(),
         _network: net::Watch::new(changed(&[Topic::Cable, Topic::Wifi, Topic::Hotspot])).map_err(|e| note("the network", e)).ok(),
+        _settings: netcfg::Watch::new(move || {
+            let _ = a.send(Msg::Adapters);
+        })
+        .map_err(|e| note("network settings", e))
+        .ok(),
         _usb: usb::Watch::new(changed(&[Topic::Usb, Topic::Drivers])).map_err(|e| note("USB", e)).ok(),
         _radio: radio::Watch::new(move |kind, state| {
             let _ = r.send(Msg::Event(Event::Radio { kind, state }));

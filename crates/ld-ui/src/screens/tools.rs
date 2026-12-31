@@ -110,5 +110,5 @@ fn ports(d: &Desk, r: &Reply) -> View {
         let c = &all[i];
         slim_text(contrast, &format!("{} {}", c.protocol, c.local), &format!("{}, process {}", short_name(&c.program), c.pid))
     });
-    section(&format!("{count} programs wait for a connection"), list)
+    section(&if count == 1 { "1 open port".into() } else { format!("{count} open ports") }, list)
 }

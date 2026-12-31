@@ -7,7 +7,8 @@ use ld_core::rules::Reach;
 use ld_core::text::human_bytes;
 use ld_core::{Code, LdError, Result};
 use std::ffi::c_void;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::os::windows::io::AsRawSocket;
 use std::time::{Duration, Instant};
 use windows::Networking::Connectivity::{NetworkConnectivityLevel, NetworkInformation, NetworkStatusChangedEventHandler, WwanDataClass};
 use windows::Win32::Foundation::HANDLE;
@@ -553,6 +554,17 @@ pub fn neighbours(adapter: &Adapter, known: &[String]) -> Result<Vec<Neighbour>>
 }
 
 // ---- Repairs -----------------------------------------------------------------------------------
+
+/// Which of these sockets have something to read, after `time` at most. Read timeouts are no use for short
+/// waits, because Windows stretches them by up to half a second.
+pub fn readable<'a>(sockets: impl Iterator<Item = &'a UdpSocket>, time: Duration) -> Vec<bool> {
+    let mut all: Vec<WSAPOLLFD> = sockets.map(|s| WSAPOLLFD { fd: SOCKET(s.as_raw_socket() as usize), events: POLLRDNORM, ..Default::default() }).collect();
+    // Rounded up, because the last part of a millisecond would otherwise pass in a busy loop.
+    let ms = time.as_micros().div_ceil(1000).min(60_000) as i32;
+    // SAFETY: the list is valid for the whole call, and its length goes along.
+    unsafe { WSAPoll(all.as_mut_ptr(), all.len() as u32, ms) };
+    all.iter().map(|p| p.revents.0 != 0).collect()
+}
 
 /// Clears the Windows name cache. Only the broker may call this: without administrator rights, Windows reports
 /// success and keeps every entry.

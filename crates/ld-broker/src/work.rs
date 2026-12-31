@@ -180,16 +180,29 @@ fn send_names_to_guard(a: &Adapter) -> Result<()> {
     if !guard::answers(false) {
         return Err(LdError::new(Code::NeedsGuard, "The guard does not answer lookups yet, so nothing was changed. Try again in a moment."));
     }
-    if netcfg::saved_name_servers(&a.guid).is_none() {
-        // Saved first and changed second: whatever happens in between, the old servers are known.
-        registry::write(&format!("dns.{}", a.guid), &join(&netcfg::current(a).name_servers, None))?;
-        let mut all = listed();
-        all.push(a.guid.clone());
-        registry::write(ADAPTERS, &all.join(","))?;
+    match netcfg::saved_name_servers(&a.guid) {
+        None => {
+            // Saved first and changed second: whatever happens in between, the old servers are known.
+            registry::write(&format!("dns.{}", a.guid), &join(&netcfg::current(a).name_servers, None))?;
+            let mut all = listed();
+            all.push(a.guid.clone());
+            registry::write(ADAPTERS, &all.join(","))?;
+        }
+        Some(saved) => {
+            let chosen: Vec<IpAddr> = [false, true].iter().flat_map(|v6| netcfg::name_servers(&a.guid, *v6).unwrap_or_default().split([',', ' ']).filter_map(|s| s.parse().ok()).collect::<Vec<_>>()).collect();
+            registry::write(&format!("dns.{}", a.guid), &join(&newest(&saved, &chosen), None))?;
+        }
     }
     point_at_guard(&a.guid)?;
     service::set_auto_start(service::GUARD, true)?;
     net::flush_names()
+}
+
+/// The servers to go back to one day. One that was chosen since the last time replaces the saved ones of its
+/// kind, so it is not lost.
+fn newest(saved: &[IpAddr], chosen: &[IpAddr]) -> Vec<IpAddr> {
+    let of = |list: &[IpAddr], v6: bool| list.iter().copied().filter(|s| s.is_ipv6() == v6 && !s.is_loopback()).collect::<Vec<_>>();
+    [false, true].into_iter().flat_map(|v6| Some(of(chosen, v6)).filter(|c| !c.is_empty()).unwrap_or_else(|| of(saved, v6))).collect()
 }
 
 fn listed() -> Vec<String> {
@@ -255,6 +268,14 @@ pub fn uninstall() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_server_chosen_in_between_is_kept() {
+        let ips = |t: &str| t.split(' ').filter_map(|s| s.parse().ok()).collect::<Vec<IpAddr>>();
+        assert_eq!(newest(&ips("1.1.1.1 2606:4700::1111"), &ips("127.0.0.1 ::1")), ips("1.1.1.1 2606:4700::1111"), "the guard's own address is no choice");
+        assert_eq!(newest(&ips("1.1.1.1 2606:4700::1111"), &ips("9.9.9.9 ::1")), ips("9.9.9.9 2606:4700::1111"));
+        assert!(newest(&[], &[]).is_empty());
+    }
 
     #[test]
     fn an_interrupted_test_can_be_read_back() {

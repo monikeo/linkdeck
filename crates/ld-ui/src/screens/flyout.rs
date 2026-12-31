@@ -156,7 +156,8 @@ fn welcome(d: &Desk, to: &To) -> Option<View> {
     let set = |key: &str, value: &str| Command::SettingsSet { key: key.into(), value: value.into() };
     let seen = || ("welcomed".to_string(), set("welcomed", "true"));
     let (traffic, protect) = (d.state.settings.traffic, d.busy("protect"));
-    let yes = Msg::Then(vec![("list".into(), set("threat_list", "medium")), ("protect".into(), Command::GuardSet { traffic, websites: true }), ("networks".into(), set("bad_networks", "true")), seen()]);
+    // Networks come last: their list is fetched first, and without a connection the websites are on already.
+    let yes = Msg::Then(vec![("list".into(), set("threat_list", "medium")), ("protect".into(), Command::GuardSet { traffic, websites: true }), seen(), ("networks".into(), set("bad_networks", "true"))]);
     let text = "LinkDeck can refuse known scam and malware sites, and networks run by criminals. The lists come from HaGeZi and the Spamhaus Project. LinkDeck asks for your permission before it starts.";
     let buttons = vec![v(button(to, Tone::Main, "Turn on", "Turn on protection", yes).is_enabled(d.online() && !protect)), v(button(to, Tone::Plain, "Not now", "Not now", Msg::Then(vec![seen()])))];
     Some(card(vec![padded(vec![v(strong("Block dangerous sites?")), v(body(text)), v(line(S, buttons)), v(quiet(d, "You find this later under Traffic."))])]))

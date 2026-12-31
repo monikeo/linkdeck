@@ -5,21 +5,31 @@ use crate::message::{self, Question};
 use ld_core::blocklist::{ListSize, NameList, normalize};
 use ld_ipc::guard::{HEALTH_NAME, secure_host};
 use ld_win::http::Client;
+use ld_win::net::readable;
 use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-/// One name server gets this long before the next one is asked.
+/// One name server gets this long before the next one is asked too. Good ones need 5 to 50 ms.
+const HEAD_START: Duration = Duration::from_millis(300);
+/// How long the last one that was asked may take.
 const PATIENCE: Duration = Duration::from_millis(1500);
 const MAX_ANSWER: usize = 65_535;
 const MAX_SITES: usize = 2048;
+/// Answers kept for programs that ask past the memory of Windows, as browsers do. With at most half a
+/// kilobyte each, that is less than 400 KB in the worst case.
+const MAX_KEPT: usize = 512;
+const MAX_KEPT_SIZE: usize = 512;
+/// Nothing is used longer than this, whatever its server allows.
+const LONGEST: u32 = 3600;
 
 /// The network the PC is on now.
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 pub struct Place {
     pub servers: Vec<SocketAddr>,
     /// Why nothing is refused here, for example because a VPN is on.
@@ -38,13 +48,51 @@ struct Encrypted {
     url: String,
 }
 
+struct Kept {
+    answer: Vec<u8>,
+    from: Instant,
+    /// Seconds.
+    life: u32,
+}
+
+/// The latest answers, each until its own time is up.
+#[derive(Default)]
+struct Answers {
+    all: HashMap<Vec<u8>, Kept>,
+    order: VecDeque<Vec<u8>>,
+}
+
+impl Answers {
+    /// The answer and its age in seconds.
+    fn find(&self, key: &[u8]) -> Option<(&[u8], u32)> {
+        let k = self.all.get(key)?;
+        let age = k.from.elapsed().as_secs() as u32;
+        (age < k.life).then_some((&k.answer, age))
+    }
+
+    fn keep(&mut self, key: Vec<u8>, answer: &[u8], life: u32) {
+        let new = Kept { answer: answer.to_vec(), from: Instant::now(), life: life.min(LONGEST) };
+        if self.all.insert(key.clone(), new).is_none() {
+            self.order.push_back(key);
+        }
+        if self.order.len() > MAX_KEPT
+            && let Some(old) = self.order.pop_front()
+        {
+            self.all.remove(&old);
+        }
+    }
+}
+
 pub struct Resolver {
     own: RwLock<NameList>,
     public: RwLock<(NameList, ListSize)>,
     place: RwLock<Place>,
-    encrypted: RwLock<Option<Encrypted>>,
+    /// How often in a row the first name server needed longer than its head start.
+    late: AtomicU8,
+    encrypted: RwLock<Option<Arc<Encrypted>>>,
     paused: Mutex<Option<(Instant, i64)>>,
     sites: Mutex<Sites>,
+    answers: Mutex<Answers>,
     /// Asks for a fresh look at the network after no name server answered.
     trouble: Sender<()>,
 }
@@ -61,9 +109,11 @@ impl Resolver {
             own: RwLock::default(),
             public: RwLock::default(),
             place: RwLock::default(),
+            late: AtomicU8::new(0),
             encrypted: RwLock::default(),
             paused: Mutex::default(),
             sites: Mutex::default(),
+            answers: Mutex::default(),
             trouble,
         }
     }
@@ -94,13 +144,27 @@ impl Resolver {
     pub fn set_name_server(&self, url: &str) -> ld_core::Result<()> {
         let mut e = self.encrypted.write().unwrap();
         if e.as_ref().map_or("", |e| e.url.as_str()) != url {
-            *e = if url.is_empty() { None } else { Some(Encrypted { client: Client::new(3)?, url: url.into() }) };
+            *e = if url.is_empty() { None } else { Some(Arc::new(Encrypted { client: Client::new(3)?, url: url.into() })) };
         }
         Ok(())
     }
 
-    pub fn set_place(&self, p: Place) {
-        *self.place.write().unwrap() = p;
+    /// Answers belong to one network: another one may know other names, or give other addresses for them.
+    /// Returns whether this is another network than before.
+    pub fn set_place(&self, p: Place) -> bool {
+        let mut place = self.place.write().unwrap();
+        let other = *place != p;
+        if other {
+            *place = p;
+            drop(place);
+            self.forget_answers();
+        }
+        other
+    }
+
+    pub fn forget_answers(&self) {
+        *self.answers.lock().unwrap() = Answers::default();
+        self.late.store(0, Ordering::Relaxed);
     }
 
     pub fn aside(&self) -> Option<String> {
@@ -149,6 +213,10 @@ impl Resolver {
         if self.paused_until().is_none() && self.place.read().unwrap().aside.is_none() && self.blocked_by(&q.name).is_some() {
             return Step::Answer(message::refuse(query, &q));
         }
+        let answers = self.answers.lock().unwrap();
+        if let Some((a, age)) = answers.find(&message::key(query, &q)) {
+            return Step::Answer(message::again(a, &q, query, age));
+        }
         Step::Ask(q)
     }
 
@@ -161,6 +229,8 @@ impl Resolver {
                 // It only came this far because of a pause, a VPN or a sign-in page.
                 if self.blocked_by(&q.name).is_some() {
                     message::forget_soon(&mut a, q);
+                } else {
+                    self.keep(query, q, &a);
                 }
                 a
             }
@@ -168,6 +238,17 @@ impl Resolver {
                 let _ = self.trouble.send(());
                 message::failed(query, q)
             }
+        }
+    }
+
+    /// Behind a VPN or a sign-in page, answers are good for that moment only. Long ones may not fit every
+    /// program that asks, so they are fetched each time.
+    fn keep(&self, query: &[u8], q: &Question, answer: &[u8]) {
+        if answer.len() > MAX_KEPT_SIZE || query.len() > MAX_KEPT_SIZE || self.place.read().unwrap().aside.is_some() {
+            return;
+        }
+        if let Some(life) = message::lifetime(answer, q) {
+            self.answers.lock().unwrap().keep(message::key(query, q), answer, life);
         }
     }
 
@@ -182,8 +263,8 @@ impl Resolver {
 
     /// Never falls back to an open lookup by itself, because the user chose that nobody can read along.
     fn ask_encrypted(&self, query: &[u8], q: &Question) -> Option<Vec<u8>> {
-        let e = self.encrypted.read().unwrap();
-        let e = e.as_ref()?;
+        // Nothing stays locked during the request, or a change of settings would wait for the internet.
+        let e = self.encrypted.read().unwrap().clone()?;
         // The ID is zero on this path (RFC 8484), and put back afterwards.
         let mut m = query.to_vec();
         m[..2].fill(0);
@@ -197,10 +278,25 @@ impl Resolver {
 
     fn ask_network(&self, query: &[u8], q: &Question) -> Option<Vec<u8>> {
         let servers: Vec<SocketAddr> = self.place.read().unwrap().servers.iter().take(3).copied().collect();
-        servers.into_iter().find_map(|s| {
-            let a = over_udp(s, query, q)?;
-            if message::is_cut_short(&a) { over_tcp(s, query, q).or(Some(a)) } else { Some(a) }
-        })
+        let (server, a) = race(&servers, query, q)?;
+        self.prefer(&servers, server);
+        if message::is_cut_short(&a) { over_tcp(server, query, q).or(Some(a)) } else { Some(a) }
+    }
+
+    /// A first name server that was late three times in a row changes places with the one that answered.
+    fn prefer(&self, asked: &[SocketAddr], answered: SocketAddr) {
+        if asked.first() == Some(&answered) {
+            return self.late.store(0, Ordering::Relaxed);
+        }
+        if self.late.fetch_add(1, Ordering::Relaxed) >= 2 {
+            self.late.store(0, Ordering::Relaxed);
+            let mut p = self.place.write().unwrap();
+            if p.servers.first() == asked.first()
+                && let Some(i) = p.servers.iter().position(|s| *s == answered)
+            {
+                p.servers.swap(0, i);
+            }
+        }
     }
 
     fn remember(&self, name: &str, ips: Vec<IpAddr>) {
@@ -223,24 +319,65 @@ fn random() -> u64 {
     RandomState::new().build_hasher().finish()
 }
 
-fn over_udp(server: SocketAddr, query: &[u8], q: &Question) -> Option<Vec<u8>> {
-    let any: IpAddr = if server.is_ipv4() { Ipv4Addr::UNSPECIFIED.into() } else { Ipv6Addr::UNSPECIFIED.into() };
-    let port = || 49_152 + (random() % 16_384) as u16;
-    let s = (0..4).find_map(|_| UdpSocket::bind((any, port())).ok()).or_else(|| UdpSocket::bind((any, 0)).ok())?;
-    // A connected socket only takes messages from this one server.
-    s.connect(server).ok()?;
-    let id = (random() as u16).to_be_bytes();
-    let mut m = query.to_vec();
-    m[..2].copy_from_slice(&id);
-    s.send(&m).ok()?;
-    let (end, mut b) = (Instant::now() + PATIENCE, vec![0; 4096]);
+/// A lookup on its way to one name server.
+struct Asked {
+    server: SocketAddr,
+    socket: UdpSocket,
+    id: [u8; 2],
+}
+
+impl Asked {
+    fn new(server: SocketAddr, query: &[u8]) -> Option<Self> {
+        let any: IpAddr = if server.is_ipv4() { Ipv4Addr::UNSPECIFIED.into() } else { Ipv6Addr::UNSPECIFIED.into() };
+        let port = || 49_152 + (random() % 16_384) as u16;
+        let socket = (0..4).find_map(|_| UdpSocket::bind((any, port())).ok()).or_else(|| UdpSocket::bind((any, 0)).ok())?;
+        // A connected socket only takes messages from this one server.
+        socket.connect(server).ok()?;
+        socket.set_nonblocking(true).ok()?;
+        let id = (random() as u16).to_be_bytes();
+        let mut m = query.to_vec();
+        m[..2].copy_from_slice(&id);
+        socket.send(&m).ok()?;
+        Some(Self { server, socket, id })
+    }
+}
+
+/// Asks the first name server, and the next one too when an answer takes long. The first good answer counts.
+fn race(servers: &[SocketAddr], query: &[u8], q: &Question) -> Option<(SocketAddr, Vec<u8>)> {
+    let (mut left, mut open, mut no_help) = (servers.iter(), Vec::<Asked>::new(), None);
+    let (mut next, mut b) = (left.next(), vec![0; 4096]);
+    let (mut turn, mut end) = (Instant::now(), Instant::now());
     loop {
-        s.set_read_timeout(Some(end.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())?)).ok()?;
-        let n = s.recv(&mut b).ok()?;
-        if message::answers(&b[..n], id, query, q) {
-            b.truncate(n);
-            b[..2].copy_from_slice(&query[..2]);
-            return Some(b);
+        let now = Instant::now();
+        if let Some(server) = next.filter(|_| open.is_empty() || now >= turn) {
+            open.extend(Asked::new(*server, query));
+            (next, turn, end) = (left.next(), now + HEAD_START, now + PATIENCE);
+            continue;
+        }
+        if open.is_empty() || now >= end {
+            return no_help;
+        }
+        let until = if next.is_some() { turn } else { end };
+        let ready = readable(open.iter().map(|a| &a.socket), until - now);
+        // From the back, so removing one does not move those that are still to come.
+        for i in (0..open.len()).rev().filter(|i| ready[*i]) {
+            let Asked { server, socket, id } = &open[i];
+            match socket.recv(&mut b) {
+                Ok(n) if message::answers(&b[..n], *id, query, q) => {
+                    let (server, mut a) = (*server, b[..n].to_vec());
+                    a[..2].copy_from_slice(&query[..2]);
+                    if !message::is_no_help(&a) {
+                        return Some((server, a));
+                    }
+                    no_help.get_or_insert((server, a));
+                    open.swap_remove(i);
+                }
+                // Something else that arrived there. The real answer may still come.
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                // Nothing listens there.
+                Err(_) => drop(open.swap_remove(i)),
+            }
         }
     }
 }
@@ -316,6 +453,52 @@ mod tests {
         }
         r.set_place(Place { servers: vec![], aside: Some("sign-in page".into()) });
         assert!(!r.goes_encrypted("example.com"));
+    }
+
+    #[test]
+    fn answers_are_kept_for_their_time_and_their_network() {
+        use crate::message::tests::reply;
+        let r = resolver();
+        let (first, again) = (ask(1, "good.example", 1), ask(2, "GOOD.example", 1));
+        let keep = |name: &str| {
+            let query = ask(1, name, 1);
+            r.keep(&query, &message::question(&query).unwrap(), &reply(&query, &["192.0.2.7".parse().unwrap()]));
+        };
+        let known = |query: &[u8]| matches!(r.decide(query), Step::Answer(a) if a[..2] == query[..2] && a[3] & 0xF == 0);
+        assert!(!known(&first));
+        keep("good.example");
+        assert!(known(&first) && known(&again));
+        assert!(!known(&ask(1, "good.example", 28)), "another kind of address is another question");
+
+        r.set_own(&["good.example".into()], &[]);
+        assert!(refused(&r, "good.example"), "a new rule counts at once");
+        r.set_own(&[], &[]);
+        r.set_place(Place { servers: vec!["192.0.2.53:53".parse().unwrap()], aside: None });
+        assert!(!known(&first), "another network, another answer");
+
+        r.set_place(Place { servers: vec![], aside: Some("VPN".into()) });
+        keep("good.example");
+        assert!(!known(&first), "nothing is kept behind a VPN");
+        r.set_place(Place::default());
+        for i in 0..MAX_KEPT + 100 {
+            keep(&format!("site{i}.example"));
+        }
+        let kept = r.answers.lock().unwrap();
+        assert_eq!((kept.all.len(), kept.order.len()), (MAX_KEPT, MAX_KEPT));
+    }
+
+    #[test]
+    fn a_slow_name_server_goes_to_the_back() {
+        let r = resolver();
+        let (a, b): (SocketAddr, SocketAddr) = ("192.0.2.1:53".parse().unwrap(), "192.0.2.2:53".parse().unwrap());
+        let first = || r.place.read().unwrap().servers[0];
+        r.set_place(Place { servers: vec![a, b], aside: None });
+        for answered in [b, b, a, b, b] {
+            r.prefer(&[a, b], answered);
+        }
+        assert_eq!(first(), a, "never three times in a row");
+        r.prefer(&[a, b], b);
+        assert_eq!(first(), b);
     }
 
     #[test]

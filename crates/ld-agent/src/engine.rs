@@ -53,6 +53,8 @@ pub enum Msg {
     Read(Topic, Vec<Change>),
     Wlan(WlanEvent),
     Bt(BtEvent),
+    /// Somebody changed a setting of a network adapter.
+    Adapters,
     Power(bool),
     Joined(u64, Out),
     Gone(u64),
@@ -283,6 +285,9 @@ impl Engine {
             Msg::Read(t, changes) => self.finished_reading(t, changes),
             Msg::Wlan(e) => self.wlan(e),
             Msg::Bt(e) => self.bluetooth(e),
+            // The guard repairs what it can within a second or two. Whatever is left then is a fault.
+            Msg::Adapters if self.state.settings.websites => self.after(Duration::from_secs(5), Timer::Faults),
+            Msg::Adapters => {}
             Msg::Power(awake) => self.power(awake),
             Msg::Joined(id, out) => {
                 self.clients.insert(id, Client { out, subscribed: false, behind: false, late: VecDeque::new() });
@@ -325,6 +330,9 @@ impl Engine {
                 self.tray = Some(remote);
                 if let Some(keys) = shortcut_missing {
                     self.notice("shortcut", &format!("{keys} is taken"), "Another program uses it. Choose another letter in LinkDeck's settings.");
+                }
+                if self.s.careful {
+                    self.notice("careful", "LinkDeck crashed several times", "It runs again, but does nothing by itself until the next start, such as reconnecting your devices. The report under Health shows where it failed.");
                 }
                 self.look(None);
             }
@@ -696,7 +704,7 @@ impl Engine {
                     return;
                 }
                 // Devices that were connected before LinkDeck started are left alone.
-                if !self.state.loaded.contains(&d.kind) {
+                if self.s.careful || !self.state.loaded.contains(&d.kind) {
                     return;
                 }
                 match self.policies.on_connect(&d.id, d.policy, by_user, now) {
@@ -717,7 +725,7 @@ impl Engine {
 
     /// What Wi-Fi does while a cable is in.
     fn cable(&mut self, up: bool) {
-        if self.s.settings().when_cabled != WhenCabled::SwitchOff {
+        if self.s.careful || self.s.settings().when_cabled != WhenCabled::SwitchOff {
             return;
         }
         let wifi = self.state.devices.values().find(|d| d.kind == DeviceKind::Wifi).cloned();
@@ -829,6 +837,9 @@ impl Engine {
 
     /// One attempt for each favourite, in the user's order.
     fn reconnect(&mut self, second: bool) {
+        if self.s.careful {
+            return;
+        }
         if self.state.radios.get(&RadioKind::Bluetooth) == Some(&RadioState::On) {
             for id in self.s.settings().favourites {
                 let away = self.state.devices.get(&DeviceId(id.clone())).is_some_and(|d| d.link != Link::Connected);

@@ -6,13 +6,17 @@ use ld_core::{Code, LdError, Result};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::Arc;
+use std::thread::JoinHandle;
 use windows::Win32::Foundation::*;
 use windows::Win32::NetworkManagement::IpHelper::*;
 use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 use windows::Win32::Storage::FileSystem::*;
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Ioctl::*;
-use windows::core::{GUID, HSTRING, PWSTR};
+use windows::Win32::System::Registry::*;
+use windows::Win32::System::Threading::*;
+use windows::core::{GUID, HSTRING, PCWSTR, PWSTR};
 
 use crate::util::{Ctx, Handle, parse_guid, read_pwstr, wide, win32};
 
@@ -70,6 +74,94 @@ pub fn upstream(a: &crate::net::Adapter) -> Vec<IpAddr> {
     let key = format!(r"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\{}", a.guid);
     let text = crate::registry::machine(&key, "DhcpNameServer").unwrap_or_default();
     text.split([',', ' ']).filter_map(|s| s.parse().ok()).collect()
+}
+
+/// Where Windows keeps the settings of each adapter, for IPv4 and for IPv6.
+const INTERFACES: [&str; 2] = [r"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces", r"SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters\Interfaces"];
+
+/// Whether an adapter with these name servers asks only this PC.
+pub fn asks_this_pc(servers: &[IpAddr]) -> bool {
+    // Windows lists `fec0:` addresses for an adapter without an IPv6 name server. Nothing answers there.
+    let placeholder = |s: &IpAddr| matches!(s, IpAddr::V6(v) if v.segments()[0] & 0xFFC0 == 0xFEC0);
+    servers.iter().filter(|s| !placeholder(s)).all(IpAddr::is_loopback)
+}
+
+/// True when a person or a program chose another name server for this adapter. An empty setting is no choice:
+/// it is what remains after a program put the network back to automatic.
+pub fn other_server_chosen(adapter: &str) -> bool {
+    let chosen = |key: &str, name: &str| {
+        let text = crate::registry::machine(&format!(r"{key}\{adapter}"), name).unwrap_or_default();
+        text.split([',', ' ']).filter_map(|s| s.parse::<IpAddr>().ok()).any(|ip| !ip.is_loopback())
+    };
+    // The second value is the choice for one network only, in the settings of Windows 11.
+    INTERFACES.iter().any(|key| chosen(key, "NameServer") || chosen(key, "ProfileNameServer"))
+}
+
+struct Key(HKEY);
+
+// SAFETY: registry keys may be used and closed from any thread.
+unsafe impl Send for Key {}
+
+impl Drop for Key {
+    fn drop(&mut self) {
+        // SAFETY: opened once and closed once.
+        let _ = unsafe { RegCloseKey(self.0) };
+    }
+}
+
+/// Calls back when a setting of any adapter changes, until dropped. Windows announces new addresses, but not
+/// that a program changed the name servers.
+pub struct Watch {
+    stop: Arc<Handle>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Watch {
+    pub fn new(on_change: impl Fn() + Send + 'static) -> Result<Self> {
+        Self::on(HKEY_LOCAL_MACHINE, &INTERFACES, on_change)
+    }
+
+    fn on(root: HKEY, paths: &[&str], on_change: impl Fn() + Send + 'static) -> Result<Self> {
+        const WHAT: &str = "watch the network settings";
+        let event = || unsafe { CreateEventW(None, false, false, PCWSTR::null()) }.map(Handle).ctx(WHAT);
+        let mut keys = vec![];
+        for path in paths {
+            let mut key = HKEY::default();
+            win32(unsafe { RegOpenKeyExW(root, &HSTRING::from(*path), None, KEY_NOTIFY, &mut key) }.0, WHAT)?;
+            keys.push((Key(key), event()?));
+        }
+        let stop = Arc::new(event()?);
+        let end = stop.clone();
+        // Windows tells about one change and then forgets the request, so it is made again each time. It does
+        // not belong to the thread that made it, because the first one is made here: a change right after the
+        // start would otherwise be missed.
+        const WHICH: REG_NOTIFY_FILTER = REG_NOTIFY_FILTER(REG_NOTIFY_CHANGE_NAME.0 | REG_NOTIFY_CHANGE_LAST_SET.0 | REG_NOTIFY_THREAD_AGNOSTIC.0);
+        // SAFETY: key and event live as long as the thread below.
+        let ask = |(key, event): &(Key, Handle)| unsafe { RegNotifyChangeKeyValue(key.0, true, WHICH, Some(event.0), true) }.0;
+        for k in &keys {
+            win32(ask(k), WHAT)?;
+        }
+        let run = move || {
+            let events: Vec<HANDLE> = std::iter::once(end.0).chain(keys.iter().map(|k| k.1.0)).collect();
+            loop {
+                // SAFETY: every handle in the list is open.
+                let n = unsafe { WaitForMultipleObjects(&events, false, INFINITE) }.0 as usize;
+                match n.checked_sub(1).and_then(|n| keys.get(n)) {
+                    Some(k) if ask(k) == 0 => on_change(),
+                    _ => return,
+                }
+            }
+        };
+        let thread = std::thread::Builder::new().name("settings".into()).stack_size(64 * 1024).spawn(run);
+        Ok(Self { stop, thread: Some(thread.map_err(|e| LdError::new(Code::Windows, format!("LinkDeck could not watch the network settings ({e}).")))?) })
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        let _ = unsafe { SetEvent(self.stop.0) };
+        let _ = self.thread.take().map(JoinHandle::join);
+    }
 }
 
 /// Runs Windows' own `netsh` by full path. Every argument is built from typed values, never from text of the caller.
@@ -185,6 +277,48 @@ mod tests {
     fn masks() {
         assert_eq!(mask(24).to_string(), "255.255.255.0");
         assert_eq!(mask(30).to_string(), "255.255.255.252");
+    }
+
+    #[test]
+    fn only_this_pc_is_asked() {
+        let asks = |list: &[&str]| asks_this_pc(&list.iter().map(|s| s.parse().unwrap()).collect::<Vec<_>>());
+        assert!(asks(&["127.0.0.1"]) && asks(&["127.0.0.1", "::1"]) && asks(&[]));
+        assert!(asks(&["127.0.0.1", "fec0:0:0:ffff::1", "fec0:0:0:ffff::2"]), "placeholders are no servers");
+        assert!(!asks(&["192.168.1.1"]) && !asks(&["127.0.0.1", "192.168.1.1"]) && !asks(&["127.0.0.1", "fe80::1"]));
+    }
+
+    #[test]
+    fn a_watch_hears_of_every_change() {
+        let path = format!(r"Software\LinkDeckTest-{}", std::process::id());
+        // An adapter's settings sit one level below the watched key.
+        let write = |value: u32| {
+            let below = HSTRING::from(format!(r"{path}\{{adapter}}"));
+            // SAFETY: the value is four bytes long, and says so.
+            unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, &below, windows::core::w!("NameServer"), REG_DWORD.0, Some((&raw const value).cast()), 4) }.0
+        };
+        assert_eq!(write(0), 0);
+        let (tx, heard) = std::sync::mpsc::channel();
+        let watch = Watch::on(HKEY_CURRENT_USER, &[path.as_str()], move || tx.send(()).unwrap()).unwrap();
+        let changes: Vec<bool> = (1..=5)
+            .map(|value| {
+                let news = write(value) == 0 && heard.recv_timeout(std::time::Duration::from_secs(3)).is_ok();
+                while heard.recv_timeout(std::time::Duration::from_millis(20)).is_ok() {}
+                news
+            })
+            .collect();
+        drop(watch);
+        // SAFETY: deletes only the key made above.
+        assert_eq!(unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(&path)) }.0, 0);
+        assert_eq!(changes, [true; 5]);
+        assert!(heard.recv().is_err(), "the thread has ended");
+    }
+
+    #[test]
+    fn a_watch_starts_and_ends() {
+        let started = std::time::Instant::now();
+        drop(Watch::new(|| {}).unwrap());
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert!(!other_server_chosen("{00000000-0000-0000-0000-000000000000}"));
     }
 
     #[test]

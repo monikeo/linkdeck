@@ -76,9 +76,29 @@ Where the program differs from the design document, or fills a gap in it. One sh
 42. **The flyout leaves room for a taskbar that hides itself.** Windows counts that place as free, but the taskbar slides in just when somebody clicks the icon beside the clock. It covered the lowest 36 units of the flyout.
 43. **Opening LinkDeck a second time brings it to the front.** Windows gives only the program that was just started the right to come forward, so the second start passes that right on. If the flyout is open behind another window, asking for it again shows it. Before, that closed it.
 
+## Blocking that looks after itself
+
+44. **The guard checks that lookups still come to it, and sends them back when they do not.** Another program had put the network back to automatic on the test PC. LinkDeck still said that blocking was on, but nothing was refused. The guard now hears of every change to an adapter's settings, from the registry, because Windows has no notice for a changed name server. If the name server was only reset, it asks the broker to point the adapter at the guard again, at most three times an hour. If somebody chose another server, it changes nothing: LinkDeck then reports "Website blocking is not working" with a Fix button.
+45. **Repeating a permission needs no second question.** The broker still holds the old name servers of an adapter that the person had agreed to. Only for such an adapter may the guard ask, and only for this one action. A new adapter still brings up the question.
+46. **The last word has Windows.** Correct settings do not prove that lookups arrive. So the agent asks Windows for `guard.linkdeck.invalid`, a name that only the guard can answer.
+47. **"Turn on" works through its steps one after another.** All at once, the list of criminal networks was refused, because the guard was not running yet.
+
+## Faster lookups
+
+48. **The guard remembers up to 512 answers,** each for as long as its server allows, and for an hour at most. Many programs ask past the memory of Windows. A repeated lookup took 8 ms and now takes 0.14. Every new rule, setting or network empties the memory, and nothing is remembered behind a VPN or a sign-in page.
+49. **The next name server is asked after 0.3 seconds, not 1.5,** while the first one may still answer. One that is late three times in a row changes places with the one that answered. With a silent first server every lookup took 1.5 seconds. Now the first three take 0.3, and the rest are as fast as usual.
+50. **The old block list stays until the new one has arrived.** Choosing another size used to leave the PC without a list during the download. After a failed download, the guard tries again after 1, 5 and 25 minutes, then every hour, and as soon as the network changes.
+
+## After a crash
+
+51. **Every crash is written down** in `crash.log`, in LinkDeck's data folder: when, which program, and which line of code. The report for support names the place but leaves out the message, because that can hold names and addresses. The two services have no folder that a person could open, so they write to the Windows event log.
+52. **The agent comes back by itself, at most three times in ten minutes.** The start after that is a careful one: LinkDeck shows everything, but does nothing by itself, such as reconnecting devices. That is the design's safe mode. The design leaves the restart to a logon task, which decision 22 replaced, so the agent starts its own successor.
+53. **The window comes back once, on the first page,** and says why, because the page that was open may be the reason.
+54. **A crash in LinkDeck's own code writes no memory dump.** Windows held the program for four to five seconds while writing it, and the next one had to wait. Now the new window is there after about 0.6 seconds. Faults outside LinkDeck's code still get a dump.
+
 ## Not built yet
 
 - Automation rules, showing a saved Wi-Fi password after Windows Hello, sound routing per app, and the active Bluetooth codec. The design plans them for later or as experiments.
-- Safe mode after three crashes.
+
 - The MSIX package, the signed release and the Store version. They need a certificate and accounts.
 - `cargo-fuzz` needs a toolchain that was not available. Instead, a test sends 300,000 random and damaged messages through the decoder.

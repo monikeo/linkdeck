@@ -8,7 +8,7 @@ use ld_core::{Code, LdError, Result};
 use ld_ipc::broker::{ANSWER_TIME, Action, AdapterChange, Request, Response};
 use ld_ipc::{recv, send};
 use ld_win::pipe::{self, Access, Listener, Pipe};
-use ld_win::{registry, service, system};
+use ld_win::{netcfg, registry, service, system};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::Receiver;
@@ -19,6 +19,7 @@ const IDLE: Duration = Duration::from_secs(60);
 const MAX_CALLERS: usize = 4;
 
 fn main() {
+    ld_win::crash::watch("helper service", None, |_| {});
     let result = match std::env::args().nth(1).as_deref() {
         None => service::run(service::BROKER, serve),
         Some("install") => install(),
@@ -104,14 +105,22 @@ fn call(mut p: Pipe, held: &Held) {
 /// Who is calling, whether the values make sense, and whether the person agrees.
 fn allowed(p: &Pipe, request: &Request) -> Result<()> {
     let peer = p.peer()?;
-    let safe = matches!(request.action, Action::Adapter(AdapterChange::RestoreNames));
+    let again = agreed_before(&request.action);
+    let safe = again || matches!(request.action, Action::Adapter(AdapterChange::RestoreNames));
     let names: &[&str] = if safe { &["ld-agent.exe", "ld-broker.exe", "ld-guard.exe"] } else { &["ld-agent.exe"] };
     if !peer.is_ours(names) || !peer.same_publisher() {
         return Err(LdError::new(Code::Blocked, "Only LinkDeck itself may use its helper service."));
     }
     request.check()?;
     match request.question() {
-        Some(q) => system::ask_user(peer.session, "LinkDeck", &q, ANSWER_TIME),
-        None => Ok(()),
+        Some(q) if !again => system::ask_user(peer.session, "LinkDeck", &q, ANSWER_TIME),
+        _ => Ok(()),
     }
+}
+
+/// The person let this adapter's lookups go to the guard, and has not taken that back: the old servers are
+/// still written down where only an administrator can write. Doing it once more after another program undid
+/// it is a repair, so it needs no second yes, and the guard may ask for it too.
+fn agreed_before(action: &Action) -> bool {
+    matches!(action, Action::Adapter(AdapterChange::GuardNames { adapter }) if netcfg::saved_name_servers(adapter).is_some())
 }

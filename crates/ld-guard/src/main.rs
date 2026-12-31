@@ -12,6 +12,8 @@ use std::sync::mpsc::Receiver;
 const MAX_CALLERS: usize = 16;
 
 fn main() {
+    // Windows starts this service again by itself.
+    ld_win::crash::watch("guard", None, |_| {});
     if let Err(e) = service::run(service::GUARD, serve) {
         eprintln!("{}", e.message);
         std::process::exit(e.code.exit_code());
@@ -23,7 +25,7 @@ fn main() {
 fn serve(stop: Receiver<()>) -> u32 {
     let Some(base) = std::env::var_os("LOCALAPPDATA") else { return 2 };
     let Ok(mut listener) = Listener::bind(pipe::GUARD, Access::LocalUsers) else { return 3 };
-    let Ok(guard) = Guard::start(&PathBuf::from(base).join("LinkDeck"), 53) else { return 4 };
+    let Ok(guard) = Guard::start(&PathBuf::from(base).join("LinkDeck"), ld_guard::PORT) else { return 4 };
     let shared = guard.clone();
     let callers = Arc::new(AtomicUsize::new(0));
     std::thread::spawn(move || {

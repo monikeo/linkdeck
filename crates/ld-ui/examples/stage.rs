@@ -254,7 +254,7 @@ fn answer(shared: &Shared, c: Command) -> Result<Reply> {
         let text = if reads { "Windows did not answer in time." } else { "Windows refused this step (made up). Restart the PC and try again." };
         return Err(LdError::new(Code::Windows, text));
     }
-    let guard = GuardStatus { installed: true, running: w.state.settings.traffic || w.state.settings.websites, traffic: w.state.settings.traffic, websites: w.state.settings.websites, names_loaded: if w.state.settings.threat_list == ListSize::Off { 0 } else { 423_118 }, paused_until: None, aside: None };
+    let guard = GuardStatus { installed: true, running: w.state.settings.traffic || w.state.settings.websites, traffic: w.state.settings.traffic, websites: w.state.settings.websites, names_loaded: if w.state.settings.threat_list == ListSize::Off { 0 } else { 423_118 }, paused_until: None, aside: None, broken: None };
     let bare = w.scene == "empty";
     match c {
         C::Status => Ok(Reply::State(Box::new(w.state.clone()))),
@@ -367,7 +367,8 @@ fn answer(shared: &Shared, c: Command) -> Result<Reply> {
         }
         C::NetHistory { .. } => Ok(Reply::History(if bare { vec![] } else { APPS.iter().map(|(a, _, b)| TrafficRow { app: (*a).into(), bytes: Bytes { sent: b * 700, received: b * 9_000 } }).collect() })),
         C::NetConnections => Ok(Reply::Connections(if bare { vec![] } else { connections(400) })),
-        C::NetOpenPorts => Ok(Reply::Connections(if bare { vec![] } else { connections(40) })),
+        // The first program has its port open twice, as browsers do. Two equal rows once ended the window.
+        C::NetOpenPorts => Ok(Reply::Connections(if bare { vec![] } else { connections(40).into_iter().chain(connections(1)).collect() })),
         C::NetAddresses => {
             let one = |adapter: &str, last: u8, link_mbps| AddressInfo { adapter: adapter.into(), kind: adapter.into(), up: true, mac: format!("02-00-5E-10-00-{last:02X}"), addresses: vec![format!("192.0.2.{last}/24"), format!("2001:db8::{last}/64")], gateways: vec!["192.0.2.1".into()], name_servers: vec!["192.0.2.1".into()], link_mbps };
             Ok(Reply::Addresses(if bare { vec![] } else { vec![one("Ethernet", 20, 1000), one("Wi-Fi", 21, 960)] }))

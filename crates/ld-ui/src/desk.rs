@@ -12,6 +12,7 @@ use ld_core::{Code, Result};
 use ld_win::window::{self, Flyout, Look, Told};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use windows_reactor::*;
@@ -31,6 +32,10 @@ const TRIAL: Duration = Duration::from_secs(20);
 
 pub static FLYOUT: OnceLock<Flyout> = OnceLock::new();
 pub static THEME: OnceLock<WindowTheme> = OnceLock::new();
+/// The main window is on the screen.
+pub static MAIN_SEEN: AtomicBool = AtomicBool::new(false);
+/// This window replaces one that crashed, and says so once.
+pub static CAME_BACK: AtomicBool = AtomicBool::new(false);
 /// Reaches the flyout's component from another thread.
 static DOOR: Mutex<Option<ComponentCompletion<Msg>>> = Mutex::new(None);
 static LINK: OnceLock<&'static Link> = OnceLock::new();
@@ -231,6 +236,7 @@ pub enum Msg {
     /// Runs a command. The key names the row that shows the ring.
     Do(String, Command),
     Done(String, Box<Result<Reply>>),
+    /// Several commands, one after another. The first one that fails, or that the person refuses, ends it.
     Then(Vec<(String, Command)>),
     Fix(Finding),
     FixApproved(Finding),
@@ -319,6 +325,8 @@ pub struct Desk {
     /// Always there, so it can take the focus.
     pub search_box: ElementRef<TextBox>,
     lists: BTreeMap<What, List>,
+    /// What follows when the command with this key went well.
+    later: BTreeMap<String, Vec<(String, Command)>>,
     busy: BTreeSet<String>,
     fields: BTreeMap<&'static str, String>,
     id: u32,
@@ -426,6 +434,15 @@ impl Desk {
         });
     }
 
+    fn run_all(&mut self, mut all: Vec<(String, Command)>, cx: &ComponentContext<Self>) {
+        if all.is_empty() || self.busy(&all[0].0) {
+            return;
+        }
+        let (key, command) = all.remove(0);
+        self.later.insert(key.clone(), all);
+        self.run(key, command, cx);
+    }
+
     /// Asks for everything Windows knows about the open device. The old answer stays until the new one is there.
     fn read_facts(&mut self, cx: &ComponentContext<Self>) {
         if let Some(id) = self.open.as_deref().and_then(|k| k.strip_prefix(screens::DEVICE)).map(str::to_string) {
@@ -441,7 +458,12 @@ impl Desk {
 
     fn done(&mut self, key: String, result: Result<Reply>, cx: &ComponentContext<Self>) {
         self.busy.remove(&key);
+        if let Some(rest) = self.later.remove(&key).filter(|_| result.is_ok()) {
+            self.run_all(rest, cx);
+        }
         match result {
+            // The card is gone, and that is answer enough.
+            Ok(Reply::Done(_)) if key == "welcomed" => {}
             Ok(Reply::Done(text)) => {
                 match key.as_str() {
                     "address" => {
@@ -557,6 +579,9 @@ impl Desk {
 
     fn saw(&mut self, seen: bool, cx: &ComponentContext<Self>) {
         self.seen = seen;
+        if !self.flyout {
+            MAIN_SEEN.store(seen, Ordering::Relaxed);
+        }
         link().seen(self.id, seen);
         self.now = ld_win::system::now();
         if seen {
@@ -644,6 +669,7 @@ impl Component for Desk {
             });
         }
         let news = link().look(id);
+        let sorry = || Said { number: 0, mood: Mood::Bad, text: "The window crashed and was opened again. The report under Health shows where it failed.".into(), next: None };
         Self {
             flyout: start.flyout,
             page: start.page.unwrap_or(Page::Devices),
@@ -657,7 +683,7 @@ impl Component for Desk {
             size: if start.flyout { 360.0 } else { WIDTH },
             look: Look::now(),
             shown: BTreeMap::new(),
-            said: None,
+            said: (!start.flyout && CAME_BACK.swap(false, Ordering::Relaxed)).then(sorry),
             confirm: None,
             consent: None,
             trial: false,
@@ -667,6 +693,7 @@ impl Component for Desk {
             search_box: ElementRef::new(),
             lists: BTreeMap::new(),
             busy: BTreeSet::new(),
+            later: BTreeMap::new(),
             fields: BTreeMap::new(),
             id,
             seen: false,
@@ -704,7 +731,7 @@ impl Component for Desk {
             Msg::Again(what) => self.read(what, cx),
             Msg::Do(key, command) => self.run(key, command, cx),
             Msg::Done(key, r) => self.done(key, *r, cx),
-            Msg::Then(all) => all.into_iter().for_each(|(key, command)| self.run(key, command, cx)),
+            Msg::Then(all) => self.run_all(all, cx),
             Msg::Fix(f) => {
                 // Asking at once is better than failing first and asking then.
                 match f.steps.iter().find(|s| !s.manual()) {

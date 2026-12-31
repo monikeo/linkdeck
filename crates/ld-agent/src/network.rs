@@ -377,6 +377,10 @@ pub fn report(s: &Shared, state: &State, faults: &[ld_core::rules::Finding]) -> 
     }
     let _ = writeln!(t, "\nReach: {:?}", net::reach());
     let _ = writeln!(t, "Faults: {:?}", faults.iter().map(|f| f.rule).collect::<Vec<_>>());
+    let _ = writeln!(t, "\nCrashes");
+    for (at, what) in ld_core::crash::for_report(&ld_win::crash::read(&s.folder), 10) {
+        let _ = writeln!(t, "  {}, {what}", ld_win::system::local_text(at));
+    }
     let _ = writeln!(t, "\nLog\n{}", log::tail(&s.folder, 80));
     t
 }

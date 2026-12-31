@@ -38,15 +38,29 @@ fn pass_on(signal: &Signal) {
     }
 }
 
-/// Whether the window that runs now ends within a second.
-fn gone_soon() -> bool {
-    (0..10).any(|_| {
+/// Whether the window that runs now ends within these tenths of a second.
+fn gone_soon(tenths: u32) -> bool {
+    (0..tenths).any(|_| {
         std::thread::sleep(Duration::from_millis(100));
         !Signal::exists("LinkDeck.window")
     })
 }
 
+/// Runs in the window that has just crashed. Whoever looked at it gets a new one, on the first page, because
+/// the page that was open may be the reason. A second crash soon after is left alone.
+fn come_back(crashes: usize) {
+    if crashes <= 1
+        && desk::MAIN_SEEN.load(Ordering::Relaxed)
+        && let Ok(me) = std::env::current_exe()
+    {
+        let _ = std::process::Command::new(me).arg(AFTER_CRASH).spawn();
+    }
+}
+
+const AFTER_CRASH: &str = "--after-crash";
+
 fn main() {
+    ld_win::crash::watch("window", Some(ld_core::crash::folder()), come_back);
     let args: Vec<String> = std::env::args().skip(1).collect();
     let value = |name: &str| args.iter().find_map(|a| a.strip_prefix(name));
     ld_win::taskbar::one_app();
@@ -54,7 +68,13 @@ fn main() {
     if let Some(folder) = value("--start-entry=") {
         std::process::exit(ld_win::taskbar::start_entry(std::path::Path::new(folder)).map_or_else(|e| e.code.exit_code(), |()| 0));
     }
-    let page = value("--page=").and_then(Page::from_name);
+    let after_crash = args.iter().any(|a| a == AFTER_CRASH);
+    if after_crash {
+        // The old one is still there while Windows writes its own report.
+        gone_soon(300);
+        desk::CAME_BACK.store(true, Ordering::Relaxed);
+    }
+    let page = value("--page=").and_then(Page::from_name).or(after_crash.then_some(Page::Devices));
     let Ok(show) = Signal::create("LinkDeck.show") else { return };
     // One window for each session. A second start only shows the first.
     let running = loop {
@@ -70,7 +90,7 @@ fn main() {
             (Err(_), _) => return,
         }
         // A window that is just closing no longer hears the question. Then this start opens a new one.
-        if !gone_soon() {
+        if !gone_soon(10) {
             return;
         }
     };

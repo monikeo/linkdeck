@@ -46,6 +46,13 @@ impl AppId {
     fn condition(&self) -> FWPM_FILTER_CONDITION0 {
         when(FWPM_CONDITION_ALE_APP_ID, FWP_BYTE_BLOB_TYPE, FWP_CONDITION_VALUE0_0 { byteBlob: self.0 })
     }
+
+    /// The program that wants the connection, also when another one carries it. An antivirus or VPN program that
+    /// checks web pages takes over the connections of a browser. The browser then only talks to this PC, and the
+    /// connection to the website belongs to the other program.
+    fn behind(&self) -> FWPM_FILTER_CONDITION0 {
+        when(FWPM_CONDITION_ALE_ORIGINAL_APP_ID, FWP_BYTE_BLOB_TYPE, FWP_CONDITION_VALUE0_0 { byteBlob: self.0 })
+    }
 }
 
 /// “This field of a connection has this value.” Whatever `value` points at must outlive the condition.
@@ -171,7 +178,7 @@ impl Engine {
         // Every public IPv6 address, and the public IPv4 ones that a phone network reaches through IPv6.
         let mut v6 = [("2000::", 3), ("64:ff9b::", 96)].map(|(a, n)| FWP_V6_ADDR_AND_MASK { addr: a.parse::<Ipv6Addr>().map(|a| a.octets()).unwrap_or_default(), prefixLength: n });
 
-        let mut base: Vec<_> = apps.iter().map(AppId::condition).collect();
+        let mut base: Vec<_> = apps.iter().map(AppId::behind).collect();
         base.push(when(FWPM_CONDITION_IP_PROTOCOL, FWP_UINT8, FWP_CONDITION_VALUE0_0 { uint8: 6 }));
         base.push(when(FWPM_CONDITION_IP_REMOTE_PORT, FWP_UINT16, FWP_CONDITION_VALUE0_0 { uint16: 80 }));
         let mut on_v4 = base.clone();

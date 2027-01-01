@@ -101,11 +101,12 @@ Display scaling at 100, 150 and 200%, text size at 200%, a contrast theme, and a
 - The release files in daily use. GitHub builds them with Microsoft's compiler tools, and the tests described here used a build made with the GNU ones
 - The two services over a longer time. Website blocking with a public list of 259,427 names has run on the test PC since 31 December 2026. Installing, updating, counting traffic per program, blocking programs, addresses and websites, crashes of the guard, and uninstalling were tried for a few minutes each time
 - Bringing website blocking back while the guard runs. After its start it was seen on the test PC. That the guard hears of such a change while it runs is only covered by an automatic test
-- The rule about pages without encryption in a real browser: that it stops the page, what each browser then shows, and whether an antivirus program that checks web traffic gets in its way
+- The rule about pages without encryption together with a program other than NordVPN's Threat Protection that takes over web traffic. With that one it stopped such pages in Chrome, Edge and Brave, which then say that the page sent no data, not that LinkDeck blocked it. Firefox did not show the page either, but its message was not seen
+- Traffic per program while such a program is active. The browsers' traffic then most likely counts for that program
 - That a blocked program gets no connection from outside either. The filters for it are new
 - Opening the line to Windows' Wi-Fi service again after that service restarts, a Bluetooth stick that is plugged in or pulled out, and Wi-Fi that makes room for a cable. The decisions behind them have automatic tests where possible
 - The opening times above with the newest version. They are from 30 December 2026
-- The lists of ads, adult sites and ways around, safe search and the YouTube limit in the installed copy. They were tested with the real lists in a separate guard that Windows did not use
+- The lists of ads, adult sites and ways around, safe search and the YouTube limit in daily use. In the installed copy they worked for half a minute on 1 January 2027
 - Whether Firefox gives up its own encrypted lookups when "Ways around blocking" is on
 - The Mica background, because the test PC has transparency effects turned off
 - Seven days without a restart

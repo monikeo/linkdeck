@@ -72,8 +72,8 @@ Measured on 30 December 2026 with the release build, 50 made-up devices, and a l
 
 | | Goal | Measured |
 |---|---|---|
-| Flyout opens | 80 ms | Calm: 34 ms in the middle, 35 ms at worst, 20 times. Busy: 50 and 71 ms, 20 times |
-| Flyout opens for the first time | 500 ms | Calm: 450 ms in the middle, **721 ms** at worst, 12 times. Busy: **683** and **732 ms**, 9 times |
+| Flyout opens | 80 ms | Calm: 34 ms in the middle, 35 ms at worst, 15 times (1 January 2027). Busy: 50 and 71 ms, 20 times |
+| Flyout opens for the first time | 500 ms | Calm: 434 ms in the middle, 467 ms at worst, 5 times (1 January 2027). Two days earlier the slowest of 12 took **721 ms**. Busy: **683** and **732 ms**, 9 times |
 | Memory in use, flyout | 60 MB | 8 to 10 MB, 18 MB after scrolling and searching, 5 to 8 MB while hidden |
 | Memory in use, large window | 60 MB | 32 to 47 MB |
 | Work of a hidden window | none | 0 ms in 8 seconds |
@@ -105,7 +105,6 @@ Display scaling at 100, 150 and 200%, text size at 200%, a contrast theme, and a
 - Traffic per program while such a program is active. The browsers' traffic then most likely counts for that program
 - That a blocked program gets no connection from outside either. The filters for it are new
 - Opening the line to Windows' Wi-Fi service again after that service restarts, a Bluetooth stick that is plugged in or pulled out, and Wi-Fi that makes room for a cable. The decisions behind them have automatic tests where possible
-- The opening times above with the newest version. They are from 30 December 2026
 - The lists of ads, adult sites and ways around, safe search and the YouTube limit in daily use. In the installed copy they worked for half a minute on 1 January 2027
 - Whether Firefox gives up its own encrypted lookups when "Ways around blocking" is on
 - The Mica background, because the test PC has transparency effects turned off

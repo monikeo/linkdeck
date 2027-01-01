@@ -7,12 +7,12 @@ use std::fmt;
 /// Where the releases are, on GitHub.
 pub const PROJECT: &str = "monikeo/linkdeck";
 
-/// The public half of the key that signs releases, as 128 hexadecimal digits. While there is none, LinkDeck
-/// only tells about a new version and leaves the installation to the person. A test build, or somebody who
-/// publishes versions of their own, can set another one.
+/// The public half of the key that signs releases, as 128 hexadecimal digits. `scripts/sign-release.ps1` makes the
+/// key. A test build, or somebody who publishes versions of their own, can set another one. With an empty one,
+/// LinkDeck only tells about a new version and leaves the installation to the person.
 pub const KEY: &str = match option_env!("LINKDECK_UPDATE_KEY") {
     Some(key) => key,
-    None => "",
+    None => "ddba2414c23043335f6765e716ac40ccabe9300c450041d0cd7dedf4381eeaccafaab5670fb050c83dc2b72fd2b3520dcf586bd96fffca9a861d2619b73e3dee",
 };
 
 /// The checksums of every file of a release, and the signature over them.
@@ -123,6 +123,11 @@ mod tests {
             assert_eq!(offered(&format!("{good}{odd}\n")), None, "{odd}");
         }
         assert_eq!(offered(""), None);
+    }
+
+    #[test]
+    fn the_key_is_whole() {
+        assert!(KEY.is_empty() || hex(KEY).is_some_and(|k| k.len() == 64), "one wrong digit, and nobody gets updates");
     }
 
     #[test]

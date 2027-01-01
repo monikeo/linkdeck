@@ -87,20 +87,19 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "ld-agent"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "ld-core",
  "ld-ipc",
  "ld-res",
  "ld-store",
  "ld-win",
- "serde_json",
  "toml",
 ]
 
 [[package]]
 name = "ld-broker"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "ld-core",
  "ld-ipc",
@@ -110,7 +109,7 @@ dependencies = [
 
 [[package]]
 name = "ld-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "ld-core",
  "ld-ipc",
@@ -121,14 +120,14 @@ dependencies = [
 
 [[package]]
 name = "ld-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "ld-guard"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "ld-core",
  "ld-ipc",
@@ -139,7 +138,7 @@ dependencies = [
 
 [[package]]
 name = "ld-ipc"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "ld-core",
  "postcard",
@@ -148,11 +147,11 @@ dependencies = [
 
 [[package]]
 name = "ld-res"
-version = "0.2.0"
+version = "0.2.1"
 
 [[package]]
 name = "ld-store"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "ld-core",
  "rusqlite",
@@ -162,7 +161,7 @@ dependencies = [
 
 [[package]]
 name = "ld-ui"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "ld-core",
  "ld-ipc",
@@ -173,7 +172,7 @@ dependencies = [
 
 [[package]]
 name = "ld-win"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "ld-core",
  "ld-res",

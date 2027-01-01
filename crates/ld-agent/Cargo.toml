@@ -15,7 +15,6 @@ ld-core.workspace = true
 ld-ipc.workspace = true
 ld-store.workspace = true
 ld-win.workspace = true
-serde_json.workspace = true
 toml.workspace = true
 
 [build-dependencies]

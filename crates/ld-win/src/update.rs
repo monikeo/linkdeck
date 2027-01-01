@@ -49,6 +49,11 @@ fn is_signed(key: &[u8], data: &[u8], signature: &[u8]) -> Result<bool> {
     }
 }
 
+/// Whether the LinkDeck project signed this list. Without a key nothing counts as signed.
+pub fn is_ours(sums: &[u8], signature: &[u8]) -> bool {
+    is_signed(&hex(KEY).unwrap_or_default(), sums, signature).unwrap_or(false)
+}
+
 /// Says which version this is, when the LinkDeck project signed it and every byte is as it should be.
 pub fn check(sums: &[u8], signature: &[u8], zip: &[u8]) -> Result<Version> {
     check_with(&hex(KEY).unwrap_or_default(), sums, signature, zip)

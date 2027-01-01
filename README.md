@@ -100,7 +100,7 @@ Display scaling at 100, 150 and 200%, text size at 200%, a contrast theme, and a
 
 - Windows 10, ARM64 PCs, and more than one model of Wi-Fi and Bluetooth radio
 - An Ethernet cable, a mobile data modem, NFC, a USB4 device and a wireless display: the test PC has none of them
-- The release files in daily use. GitHub builds them with Microsoft's compiler tools, and most tests described here used a build made with the GNU ones. Version 0.2.0 from the release page was installed on the test PC on 1 January 2027: website blocking, the window and the search for updates worked
+- The release files in daily use. GitHub builds them with Microsoft's compiler tools, and most tests described here used a build made with the GNU ones. Version 0.2.0 from the release page was installed on the test PC on 1 January 2027, and then updated itself to 0.2.1: website blocking, the window and the search for updates worked
 - The two services over a longer time. Website blocking with a public list of 259,427 names has run on the test PC since 31 December 2026. Installing, updating, counting traffic per program, blocking programs, addresses and websites, crashes of the guard, and uninstalling were tried for a few minutes each time
 - Bringing website blocking back while the guard runs. After its start it was seen on the test PC. That the guard hears of such a change while it runs is only covered by an automatic test
 - The rule about pages without encryption together with a program other than NordVPN's Threat Protection that takes over web traffic. With that one it stopped such pages in Chrome, Edge and Brave. The notice came after two seconds, and its button opened the website in all three. Firefox did not show the page either, but its message was not seen
@@ -110,7 +110,7 @@ Display scaling at 100, 150 and 200%, text size at 200%, a contrast theme, and a
 - Opening the line to Windows' Wi-Fi service again after that service restarts, a Bluetooth stick that is plugged in or pulled out, and Wi-Fi that makes room for a cable. The decisions behind them have automatic tests where possible
 - The lists of ads, adult sites and ways around, safe search and the YouTube limit in daily use. In the installed copy they worked for half a minute on 1 January 2027
 - Whether Firefox gives up its own encrypted lookups when "Ways around blocking" is on
-- Installing an update from the window. The signature, the check of the files and the exchange of a running program have automatic tests. Version 0.2.0 is the first one that can do it, so the whole way can only be tried with the version after it
+- An update from the window that goes wrong. The one from 0.2.0 to 0.2.1 worked on the test PC. That the old version comes back after a failure or a power cut has only automatic tests
 - The list of social media in an installed copy, and the one of gambling sites for longer than half a minute
 - The Mica background, because the test PC has transparency effects turned off
 - Seven days without a restart

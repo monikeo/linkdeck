@@ -31,8 +31,8 @@ fn file(v: Version, name: &str, limit: usize) -> Result<Vec<u8>> {
     fetch(&format!("https://github.com/{PROJECT}/releases/download/v{v}/{name}"), limit)
 }
 
-/// The published versions in GitHub's feed, the newest first. The notes of each are in there too, but with every
-/// `<` written as `&lt;`, so they cannot add a version.
+/// The versions in GitHub's feed, the newest first. A draft can be among them, but its files are not public. The
+/// notes of each are in there too, but with every `<` written as `&lt;`, so they cannot add a version.
 fn versions(feed: &[u8]) -> Result<Vec<Version>> {
     let text = String::from_utf8_lossy(feed);
     if !text.contains("<feed") {

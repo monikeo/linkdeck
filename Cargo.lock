@@ -94,6 +94,7 @@ dependencies = [
  "ld-res",
  "ld-store",
  "ld-win",
+ "serde_json",
  "toml",
 ]
 

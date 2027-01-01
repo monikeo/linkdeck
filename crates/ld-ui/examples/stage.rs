@@ -15,6 +15,7 @@ use ld_core::model::*;
 use ld_core::repair::Outcome;
 use ld_core::rules::{Finding, RuleId, StepKind};
 use ld_core::traffic::{Alert, Bytes, ProgramRate};
+use ld_core::update::Newer;
 use ld_core::wifi::{AccessPoint, Auth, Band, Network};
 use ld_core::{Code, LdError, Result};
 use ld_ipc::{ClientMsg, MAJOR, MINOR, ServerMsg, recv, send};
@@ -262,6 +263,8 @@ fn answer(shared: &Shared, c: Command) -> Result<Reply> {
         (Topic::Threats, x.threat_list != ListSize::Off, 257_402),
         (Topic::Ads, x.ads_list != AdsLevel::Off, 197_427),
         (Topic::Adult, x.adult_sites, 311_182),
+        (Topic::Gambling, x.gambling_sites, 114_524),
+        (Topic::Social, x.social_sites, 8_273),
         (Topic::Search, x.safe_search, 100),
         (Topic::Around, x.ways_around, 3_562),
     ];
@@ -430,6 +433,20 @@ fn answer(shared: &Shared, c: Command) -> Result<Reply> {
             w.tell(&ServerMsg::Changed(Subject::Blocking));
             done("Every rule is removed.".into())
         }
+        C::HttpSite { site, allow } => {
+            let name = site.clone();
+            w.settings(|s| {
+                s.http_sites.retain(|n| *n != name);
+                s.http_sites.extend(allow.then_some(name));
+            });
+            w.tell(&ServerMsg::Changed(Subject::Blocking));
+            done(if allow { format!("{site} opens without encryption now. Load the page again.") } else { format!("{site} no longer opens without encryption.") })
+        }
+        C::UpdateCheck => {
+            let found = Newer { version: "0.9.0".into(), installs: true };
+            w.event(Event::Update(Some(found)));
+            done("LinkDeck 0.9.0 is available. You have 0.1.0.".into())
+        }
         C::GuardSet { traffic, websites } => {
             w.settings(|s| (s.traffic, s.websites) = (traffic, websites));
             w.tell(&ServerMsg::Changed(Subject::Blocking));
@@ -453,7 +470,10 @@ fn answer(shared: &Shared, c: Command) -> Result<Reply> {
                 "bad_networks" => s.bad_networks = on,
                 "http_pages" => s.http_pages = on,
                 "adult_sites" => s.adult_sites = on,
+                "gambling_sites" => s.gambling_sites = on,
+                "social_sites" => s.social_sites = on,
                 "safe_search" => s.safe_search = on,
+                "update_check" => s.update_check = on,
                 "ways_around" => s.ways_around = on,
                 "allow_sites" => s.allow_sites = list(),
                 "ads_list" => s.ads_list = match value.as_str() {
@@ -549,6 +569,7 @@ fn main() -> Result<()> {
         let s = &mut state.settings;
         (s.ads_list, s.adult_sites, s.safe_search, s.youtube, s.ways_around, s.http_pages) = (AdsLevel::Normal, true, true, YouTube::Moderate, false, true);
         s.allow_sites = vec!["shop.example".into()];
+        (s.gambling_sites, s.http_sites) = (true, vec!["old-museum.example".into()]);
     }
     let http = state.settings.http_pages.then(|| Rule { id: 99, kind: "browsers".into(), target: HTTP_PAGES.into(), expires_at: None });
     let day = 86_400;

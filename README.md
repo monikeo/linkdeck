@@ -14,7 +14,8 @@ Wi-Fi, Bluetooth, USB, Ethernet, sound, traffic and blocking in one place on Win
 - **USB:** safe eject that names the program in the way, and a warning when a fast device sits in a slow port.
 - **Ethernet:** addresses, a warning for slow links, and settings per network that go back by themselves if they cut the connection.
 - **Traffic:** what each program sends and receives now and in the last 30 days, with a warning for unsigned newcomers.
-- **Blocking:** programs, addresses and websites, and whatever else you choose: ads and trackers, adult sites (18+), scam and malware sites, and pages without encryption (HTTP). Safe search and a limit for YouTube are there too. Each has its own switch and is off at first, and your own exceptions always win.
+- **Blocking:** programs, addresses and websites, and whatever else you choose: ads and trackers, adult sites (18+), gambling sites, social media, scam and malware sites, and pages without encryption (HTTP). Safe search and a limit for YouTube are there too. Each has its own switch and is off at first, and your own exceptions always win. When LinkDeck stops a page without encryption, a notice says so and has a button to allow that website.
+- **Updates:** LinkDeck looks for a new version when you ask, or every day if you want that.
 - **Health:** faults with their cause and a Fix button, a journal of driver changes, and undo.
 - **Repairs itself:** website blocking that another program switched off comes back, and so does LinkDeck after a crash.
 - **Displays, mobile data, cameras, NFC, USB4 and card readers** are listed with their details.
@@ -62,6 +63,7 @@ The command is called `ld`. If you also have a compiler that brings a linker wit
 - **Full-screen casting from an app.** Windows has no supported way, so LinkDeck opens the cast panel.
 - **The network list without location access.** Windows 11 24H2 and later refuses it. LinkDeck then shows saved networks and the current connection.
 - **Lookups that go around it.** Website blocking rests while a VPN is on, and a program with its own encrypted lookups does not see it. "Ways around blocking" refuses the names of the known encrypted name servers, but not a server that a program reaches by its address.
+- **One website at an address that it shares.** Windows' filter knows addresses and not names. If you let a website open without encryption, other websites at the same address open too.
 - **Ads that come from the same address as the page,** such as those in YouTube videos. Only an extension in the browser can remove them.
 - **A lock for children.** Whoever uses your Windows account can switch every kind of blocking off again.
 - **Asking before a program's first connection, or slowing down downloads.** Both need a kernel driver.
@@ -73,18 +75,18 @@ Measured on 30 December 2026 with the release build, 50 made-up devices, and a l
 | | Goal | Measured |
 |---|---|---|
 | Flyout opens | 80 ms | Calm: 34 ms in the middle, 35 ms at worst, 15 times (1 January 2027). Busy: 50 and 71 ms, 20 times |
-| Flyout opens for the first time | 500 ms | Calm: 434 ms in the middle, 467 ms at worst, 5 times (1 January 2027). Two days earlier the slowest of 12 took **721 ms**. Busy: **683** and **732 ms**, 9 times |
+| Flyout opens for the first time | 500 ms | Calm: 385 and 434 ms in the middle, 467 ms at worst, 5 times each (1 January 2027). Two days earlier the slowest of 12 took **721 ms**. Busy: **683** and **732 ms**, 9 times |
 | Memory in use, flyout | 60 MB | 8 to 10 MB, 18 MB after scrolling and searching, 5 to 8 MB while hidden |
 | Memory in use, large window | 60 MB | 32 to 47 MB |
 | Work of a hidden window | none | 0 ms in 8 seconds |
 | Answer time while scrolling, 20 changes a second | 16.7 ms | Calm: 0.6 ms for 99 of 100, 0 of 388 later than one frame (1 January 2027). Busy: 8.5 ms, 1 of 383 |
-| Background program, memory (1 January 2027) | 10 MB | 4.4 MB |
-| Background program, processor while idle (1 January 2027) | 0.02% | 0 to 0.002%, with 40 to 57 wake-ups a minute, depending on what Windows reports |
+| Background program, memory (1 January 2027) | 10 MB | 4.4 to 8 MB |
+| Background program, processor while idle (1 January 2027) | 0.02% | 0 to 0.002%, with 9 to 106 wake-ups a minute, depending on what Windows reports |
 | Guard, while it counts traffic and answers lookups | none | 5.3 to 5.5 MB of memory, 31 to 47 ms of processor time in 10 seconds |
 | Website lookup through the guard | none | A new name costs 0.4 ms on top of the name server's own time. A repeated one takes 0.14 ms |
 | Website lookup while the first name server is silent | none | 0.3 seconds for the first three, then as usual |
-| Website lookup with all lists on, 769,673 names (1 January 2027) | none | 0.03 ms for a refused name, a repeated one, and safe search |
-| Guard with all lists on (1 January 2027) | none | 8.5 to 10 MB of memory, and 11 MB with ads at Strong. At rest it wakes up 3 times a minute. The lists are ready 0.4 to 0.8 seconds after a start |
+| Website lookup with all lists on, 892,470 names (1 January 2027) | none | 0.02 to 0.03 ms for a refused name |
+| Guard with all lists on (1 January 2027) | none | 9 to 10 MB of memory. At rest it wakes up 3 times a minute. The lists are ready 0.3 to 0.8 seconds after a start |
 
 Windows also sets aside more memory than is in use: 80 MB for the flyout and 108 MB for the large window. The first start meets its goal on a calm PC and misses it on a busy one, because most of that time goes into loading the toolkit. LinkDeck gets the flyout ready as soon as the pointer reaches its icon beside the clock, so a click often finds it ready. After signing in, the first press of Win + Shift + K has to wait.
 
@@ -101,13 +103,15 @@ Display scaling at 100, 150 and 200%, text size at 200%, a contrast theme, and a
 - The release files in daily use. GitHub builds them with Microsoft's compiler tools, and the tests described here used a build made with the GNU ones
 - The two services over a longer time. Website blocking with a public list of 259,427 names has run on the test PC since 31 December 2026. Installing, updating, counting traffic per program, blocking programs, addresses and websites, crashes of the guard, and uninstalling were tried for a few minutes each time
 - Bringing website blocking back while the guard runs. After its start it was seen on the test PC. That the guard hears of such a change while it runs is only covered by an automatic test
-- The rule about pages without encryption together with a program other than NordVPN's Threat Protection that takes over web traffic. With that one it stopped such pages in Chrome, Edge and Brave, which then say that the page sent no data, not that LinkDeck blocked it. Firefox did not show the page either, but its message was not seen
+- The rule about pages without encryption together with a program other than NordVPN's Threat Protection that takes over web traffic. With that one it stopped such pages in Chrome, Edge and Brave. The notice came after two seconds, and its button opened the website in all three. Firefox did not show the page either, but its message was not seen
 - The same rule on a change of network. It leaves out the networks this PC is part of, so a router's own page opens even if it has a public address. That worked on one Wi-Fi network. Renewing the rule on another one, and devices with public IPv6 addresses, were not tried
 - Traffic per program while such a program is active. The browsers' traffic then most likely counts for that program
 - That a blocked program gets no connection from outside either. The filters for it are new
 - Opening the line to Windows' Wi-Fi service again after that service restarts, a Bluetooth stick that is plugged in or pulled out, and Wi-Fi that makes room for a cable. The decisions behind them have automatic tests where possible
 - The lists of ads, adult sites and ways around, safe search and the YouTube limit in daily use. In the installed copy they worked for half a minute on 1 January 2027
 - Whether Firefox gives up its own encrypted lookups when "Ways around blocking" is on
+- Installing an update from the window. The signature, the check of the files and the exchange of a running program have automatic tests. The whole way needs a signed release, and there is none yet
+- The list of social media in an installed copy, and the one of gambling sites for longer than half a minute
 - The Mica background, because the test PC has transparency effects turned off
 - Seven days without a restart
 

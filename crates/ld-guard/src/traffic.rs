@@ -91,8 +91,9 @@ impl Traffic {
     }
 
     /// Waits for a new program, for counting to begin or end, or for the end of the time, then collects
-    /// everything. It also waits while nothing is counted, because the agent asks again at once.
-    pub fn wait(&self, time: Duration) -> Batch {
+    /// everything. It also waits while nothing is counted, because the agent asks again at once. `None` means that
+    /// another agent began to wait, which then gets everything.
+    pub fn wait(&self, time: Duration) -> Option<Batch> {
         let mut i = self.inner.lock().unwrap();
         i.turn += 1;
         let turn = i.turn;
@@ -100,10 +101,7 @@ impl Traffic {
         self.news.notify_all();
         let on = i.on;
         let (mut i, _) = self.news.wait_timeout_while(i, time, |i| i.turn == turn && i.on == on && i.fresh.is_empty()).unwrap();
-        if i.turn != turn {
-            return Batch::default();
-        }
-        i.collect()
+        (i.turn == turn).then(|| i.collect())
     }
 
     /// Collects at once. Whoever waits goes on waiting, and gets what comes after this.
@@ -159,14 +157,14 @@ mod tests {
         self::waiting(&t, 1);
         let start = Instant::now();
         t.add(packet(1, 100, true), |_| "a.exe".into());
-        let (b, at) = waiting.join().unwrap();
+        let (b, at) = waiting.join().map(|(b, at)| (b.unwrap(), at)).unwrap();
         assert!(at - start < Duration::from_secs(20), "it was woken, and did not wait for the end of the time");
         assert_eq!(b.fresh.len(), 1);
         assert_eq!(b.programs, [("a.exe".into(), Bytes { sent: 100, received: 0 })]);
         // The same program again, under another ID, is no news.
         t.add(packet(2, 50, false), |_| "a.exe".into());
         t.add(packet(2, 50, false), |_| unreachable!("the name is looked up once"));
-        let b = t.wait(Duration::from_millis(50));
+        let b = t.wait(Duration::from_millis(50)).unwrap();
         assert!(b.fresh.is_empty());
         assert_eq!(b.programs, [("a.exe".into(), Bytes { sent: 0, received: 100 })]);
     }
@@ -175,7 +173,7 @@ mod tests {
     fn the_agent_rests_while_nothing_is_counted() {
         let t = Arc::new(Traffic::default());
         let from = Instant::now();
-        assert!(t.wait(Duration::from_millis(80)).programs.is_empty());
+        assert!(t.wait(Duration::from_millis(80)).unwrap().programs.is_empty());
         assert!(from.elapsed() >= Duration::from_millis(70), "an answer at once would be asked for again at once");
         let waiting = {
             let t = t.clone();
@@ -193,15 +191,15 @@ mod tests {
         let t = Traffic::default();
         t.set_on(true);
         t.add(packet(1, 100, true), |_| "a.exe".into());
-        let b = t.wait(Duration::ZERO);
+        let b = t.wait(Duration::ZERO).unwrap();
         t.give_back(b);
         t.add(packet(1, 11, true), |_| "a.exe".into());
-        let b = t.wait(Duration::ZERO);
+        let b = t.wait(Duration::ZERO).unwrap();
         assert_eq!(b.programs[0].1.sent, 111);
         assert_eq!(b.fresh.len(), 1);
         let mut window = Seen::new();
         assert_eq!(t.since(&mut window)[0].1.sent, 111, "the window has its own view");
-        assert!(t.wait(Duration::ZERO).programs.is_empty());
+        assert!(t.wait(Duration::ZERO).unwrap().programs.is_empty());
     }
 
     #[test]
@@ -226,7 +224,7 @@ mod tests {
         t.give_back(first);
         t.give_back(second);
         t.add(packet(2, 1, true), |_| "b.exe".into());
-        let b = patient.join().unwrap();
+        let b = patient.join().unwrap().unwrap();
         assert_eq!(b.programs.iter().map(|p| p.1.sent).collect::<Vec<_>>(), [18, 1]);
     }
 
@@ -248,6 +246,7 @@ mod tests {
         waiting(&t, 2);
         t.add(packet(1, 7, true), |_| "a.exe".into());
         let new = t.wait(Duration::from_millis(50));
-        assert_eq!((first.programs.len(), old.join().unwrap().programs.len(), new.programs[0].1.sent), (1, 0, 7));
+        assert_eq!((first.unwrap().programs.len(), new.unwrap().programs[0].1.sent), (1, 7));
+        assert!(old.join().unwrap().is_none(), "it has to hear why, or two signed-in people wake each other without end");
     }
 }

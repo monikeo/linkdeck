@@ -9,7 +9,7 @@ use ld_ipc::{Client, ClientMsg, Mirror, Seen, ServerMsg};
 use ld_win::pipe::{self, Pipe};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 /// How the line is doing.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -19,6 +19,8 @@ pub enum Up {
     Ready,
     /// Not connected, and why.
     Lost(String),
+    /// An update put a new program in the place of this one, so this window has to start again.
+    Replaced,
 }
 
 /// What a window gets when it looks.
@@ -89,6 +91,12 @@ impl Inner {
 }
 
 const SUBJECTS: [Subject; 6] = [Subject::Networks, Subject::Sound, Subject::Blocking, Subject::Traffic, Subject::Drivers, Subject::Actions];
+
+/// Tells the program on the disk from the one that runs, which keeps its path when it is replaced.
+fn own_file() -> Option<(SystemTime, u64)> {
+    let m = std::env::current_exe().and_then(std::fs::metadata).ok()?;
+    Some((m.modified().ok()?, m.len()))
+}
 
 #[derive(Default)]
 pub struct Link {
@@ -164,7 +172,14 @@ impl Link {
 
     fn run(&'static self) {
         let mut launch = true;
+        let mine = own_file();
         loop {
+            // An update ends the agent, so the line has always been lost by then.
+            if own_file() != mine {
+                let mut i = self.lock();
+                i.up = Up::Replaced;
+                return i.tell();
+            }
             // After a crash the agent is back within half a second.
             let (why, wait) = match self.connect(launch) {
                 Ok(c) => {

@@ -27,4 +27,5 @@ Only the newest release gets fixes.
 - The window and the agent run with your own rights. Only the broker has system rights. It accepts ten fixed actions, checks who is calling and every value, and asks you itself before a risky one.
 - The guard runs under Windows' limited LocalService account.
 - The pipes accept only your own sign-in session, or LinkDeck's own programs.
+- An update installs itself only if the list of its checksums is signed with a key that is not on GitHub. It runs behind Windows' own question for an administrator, and it refuses an older version.
 - There is no telemetry and no account.

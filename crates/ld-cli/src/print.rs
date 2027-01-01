@@ -252,6 +252,7 @@ pub fn text(r: &Reply, now: i64) -> String {
                 _ => format!("Guard: traffic {}, website blocking {}, {} names loaded", yes(guard.traffic), yes(guard.websites), ld_core::text::counted(guard.names_loaded)),
             });
             t.extend(guard.lists.iter().map(|(topic, names)| format!("  {}: {} names", topic.name(), ld_core::text::counted(*names))));
+            t.extend(guard.explains.then(|| "Windows tells you when a page without encryption was blocked.".into()));
             t.extend(guard.lists_late.then(|| "A list could not be fetched yet. LinkDeck tries again by itself.".into()));
             t.extend(guard.paused_until.map(|u| format!("Paused until {}", ld_win::system::local_text_inside(u))));
             if !recent.is_empty() {

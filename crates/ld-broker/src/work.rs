@@ -7,7 +7,7 @@ use ld_core::{Code, LdError, Result};
 use ld_ipc::broker::{Action, AdapterChange, Answer, RemoveRules, Rule};
 use ld_ipc::guard;
 use ld_win::net::{self, Adapter};
-use ld_win::wfp::{Engine, Pause};
+use ld_win::wfp::{self, Engine, Pause};
 use ld_win::{etw, netcfg, registry, service, system, usb};
 use std::net::IpAddr;
 use std::path::PathBuf;
@@ -83,7 +83,12 @@ pub fn act(action: Action, held: &Held) -> Result<Answer> {
                 Rule::Address(ip) => e.block_address(ip),
                 Rule::Range(r) => e.block_ranges("LinkDeck: block range", &[r]),
                 Rule::BadNetworks(list) => e.block_ranges("LinkDeck: known bad networks", &list),
-                Rule::Http { browsers, near } => e.block_http(&browsers, &near),
+                Rule::Http { browsers, near, sites } => {
+                    // The guard may have lost this, for example to a program that resets Windows' filter. The rule
+                    // itself works without it.
+                    let _ = wfp::guard_may_watch(true);
+                    e.block_http(&browsers, &near, &sites).inspect(|all| drop(e.guard_may_read(all)))
+                }
             }
             .map(Answer::Rules)
         }
@@ -268,6 +273,10 @@ pub fn uninstall() -> Result<()> {
     restore_names()?;
     Held::default().end_test();
     let rules = Engine::open()?.remove_all()?;
+    // While the service is there, Windows still knows its name.
+    if service::status(service::GUARD) != service::Status::Missing {
+        wfp::guard_may_watch(false)?;
+    }
     service::uninstall(service::GUARD)?;
     // The recording belongs to Windows and outlives a guard that crashed.
     etw::stop();

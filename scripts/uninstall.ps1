@@ -62,6 +62,11 @@ $env_key.Close()
 # Only the files that the installer put there. Anything else in the folder belongs to somebody.
 $ours = 'ld-ui.exe', 'ld-agent.exe', 'ld.exe', 'ld-broker.exe', 'ld-guard.exe', 'LICENSE', 'uninstall.ps1'
 foreach ($f in $ours) { $p = Join-Path $folder $f; if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force } }
+# What an update left: the files of the version before, its notes, and its working folder.
+foreach ($f in $ours) { Remove-Item (Join-Path $folder "$f.old?") -Force -ErrorAction SilentlyContinue }
+foreach ($f in 'update.undo', 'update.lock') { Remove-Item (Join-Path $folder $f) -Force -ErrorAction SilentlyContinue }
+$rest = Join-Path $folder 'update'
+if (Test-Path -LiteralPath $rest) { Remove-Item -LiteralPath $rest -Recurse -Force }
 if ((Test-Path $folder) -and -not (Get-ChildItem $folder -Force)) { Remove-Item $folder -Force }
 
 $data = Join-Path $env:LOCALAPPDATA 'LinkDeck'

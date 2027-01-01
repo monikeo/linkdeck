@@ -1,17 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! The two services: the broker for rare admin actions, the guard for traffic and website blocking.
 
-use crate::engine::Msg;
+use crate::engine::{Msg, Offer};
 use crate::shared::Shared;
-use ld_core::blocklist::{Near, Range, near_networks, normalize, valid_name};
-use ld_core::command::{BlockTarget, Connection, GuardStatus, Reply, Rule as Row};
+use ld_core::blocklist::{Near, Range, covers, is_public, near_networks, normalize, site_name};
+use ld_core::command::{BlockTarget, Command, Connection, GuardStatus, Reply, Rule as Row};
 use ld_core::traffic::{Alert, Bytes, short_name, unusual_upload};
 use ld_core::model::Subject;
 use ld_core::rules::Reach;
+use ld_core::settings::Settings;
 use ld_core::text::counted;
 use ld_core::{Code, LdError, Result};
-use ld_ipc::broker::{self, Action, AdapterChange, RemoveRules, Rule, is_browser, program_path_ok};
-use ld_ipc::guard::{Answer, Call, Config, HEALTH_NAME, Request, Response};
+use ld_ipc::broker::{self, Action, AdapterChange, MAX_SITE_ADDRESSES, RemoveRules, Rule, is_browser, program_path_ok};
+use ld_ipc::guard::{Answer, Call, Config, HEALTH_NAME, Request, Response, Stopped};
 use ld_ipc::{MAJOR, recv, send};
 use ld_store::StoredRule;
 use ld_win::net::{self, AdapterKind};
@@ -19,7 +20,7 @@ use ld_win::netcfg;
 use ld_win::pipe::{self, Pipe};
 use ld_win::registry::install_number;
 use ld_win::service::{self, Status};
-use ld_win::system::now;
+use ld_win::system::{self, now};
 use std::collections::HashMap;
 use std::net::{IpAddr, ToSocketAddrs};
 use std::path::Path;
@@ -149,12 +150,15 @@ fn config(s: &Shared, now: i64) -> Config {
     // An exception for a moment also beats the user's own rule for the same name.
     block.retain(|b| !exceptions.contains(b));
     allow.extend(exceptions);
+    let http = if s.settings().hears_of_stops() { s.store().find_rule(&BlockTarget::App(HTTP_PAGES.into())).ok().flatten() } else { None };
     Config {
         traffic: x.traffic,
         websites: x.websites,
         threats: x.threat_list,
         ads: x.ads_list,
         adult: x.adult_sites,
+        gambling: x.gambling_sites,
+        social: x.social_sites,
         safe_search: x.safe_search,
         youtube: x.youtube,
         around: x.ways_around,
@@ -162,6 +166,7 @@ fn config(s: &Shared, now: i64) -> Config {
         block,
         allow,
         name_server: x.name_server,
+        http_filters: http.map(|r| r.filters).unwrap_or_default(),
     }
 }
 
@@ -255,6 +260,7 @@ pub fn set_guard(s: &Arc<Shared>, traffic: bool, websites: bool) -> Result<Reply
     }
     announce(s, None);
     follow_guard(s);
+    follow_stops(s);
     Ok(Reply::Done(
         match (traffic, websites) {
             (true, true) => "LinkDeck counts traffic per program and refuses names on your lists.",
@@ -286,6 +292,10 @@ fn is_filter(t: &BlockTarget) -> bool {
     !matches!(t, BlockTarget::Site(_))
 }
 
+fn no_website(text: &str) -> LdError {
+    LdError::new(Code::BadRequest, format!("“{}” is not a website name. Use a name such as example.com.", text.trim()))
+}
+
 /// Checks the text and gives it one spelling, so the same rule is not added twice.
 fn tidy(target: BlockTarget) -> Result<BlockTarget> {
     let bad = |m: String| LdError::new(Code::BadRequest, m);
@@ -307,13 +317,7 @@ fn tidy(target: BlockTarget) -> Result<BlockTarget> {
             BlockTarget::Address(text.map_err(|_| bad(format!("“{a}” is not an address. Use 203.0.113.7 or a range such as 203.0.113.0/24.")))?)
         }
         BlockTarget::Site(n) => {
-            let n = n.trim();
-            let host = n.split_once("://").map_or(n, |x| x.1).split(['/', ':']).next().unwrap_or_default();
-            let name = normalize(host);
-            if !valid_name(&name) {
-                return Err(bad(format!("“{n}” is not a website name. Use a name such as example.com.")));
-            }
-            BlockTarget::Site(name)
+            BlockTarget::Site(site_name(&n).ok_or_else(|| no_website(&n))?)
         }
     })
 }
@@ -331,10 +335,9 @@ pub fn forget_lost_rules(s: &Shared) {
     if gone == 0 {
         return;
     }
-    let rules = |x: &mut ld_core::settings::Settings| {
-        (x.bad_networks, x.http_pages) = (false, false);
-        x.http_browsers.clear();
-        x.http_near.clear();
+    let rules = |x: &mut Settings| {
+        x.bad_networks = false;
+        x.forget_http_rule();
         Ok(())
     };
     if let Err(e) = s.change_settings(rules) {
@@ -342,7 +345,7 @@ pub fn forget_lost_rules(s: &Shared) {
     }
     s.log(&format!("{gone} block rules of an earlier installation are gone"));
     let title = "Old block rules no longer apply".into();
-    s.post(Msg::Notice { about: "rules".into(), title, text: format!("LinkDeck was uninstalled in between, which removed {} from Windows. Block again what you still want blocked.", if gone == 1 { "1 rule".into() } else { format!("{gone} rules") }) });
+    s.post(Msg::Notice { about: "rules".into(), title, offer: None, text: format!("LinkDeck was uninstalled in between, which removed {} from Windows. Block again what you still want blocked.", if gone == 1 { "1 rule".into() } else { format!("{gone} rules") }) });
 }
 
 /// Takes a name off the list of websites that are always allowed, which would win over a rule for the same name.
@@ -684,32 +687,122 @@ fn at_home() -> Option<Vec<Near>> {
     (!all.is_empty()).then(|| near_networks(all.into_iter().flat_map(|a| a.addresses)))
 }
 
+/// The public addresses of one website, also under its `www` name.
+fn addresses_of(site: &str) -> Vec<IpAddr> {
+    let look = |name: &str| (name, 80).to_socket_addrs().map(|all| all.map(|a| a.ip()).collect::<Vec<_>>()).unwrap_or_default();
+    let mut all = look(site);
+    all.extend(look(&format!("www.{site}")));
+    all.retain(is_public);
+    all
+}
+
+/// The addresses of these websites, and whether each one has any now.
+fn look_up(sites: &[String]) -> (Vec<IpAddr>, bool) {
+    let (mut all, mut complete) = (vec![], true);
+    for some in sites.chunks(8) {
+        std::thread::scope(|t| {
+            let asked: Vec<_> = some.iter().map(|site| t.spawn(|| addresses_of(site))).collect();
+            for a in asked {
+                let found = a.join().unwrap_or_default();
+                complete &= !found.is_empty();
+                all.extend(found);
+            }
+        });
+    }
+    (all, complete)
+}
+
+/// Which addresses the rule leaves open from now on. A website often has more of them than one answer holds, so
+/// what is open stays while it still fits, or while a name cannot be looked up. `anew` forgets the old ones.
+fn left_open(old: &[IpAddr], found: (Vec<IpAddr>, bool), anew: bool) -> Vec<IpAddr> {
+    let (new, complete) = found;
+    let mut all = vec![];
+    if !anew && (!complete || new.iter().all(|ip| old.contains(ip))) {
+        all.extend_from_slice(old);
+    }
+    for ip in new {
+        if !all.contains(&ip) {
+            all.push(ip);
+        }
+    }
+    // The oldest ones leave first.
+    all.drain(..all.len().saturating_sub(MAX_SITE_ADDRESSES));
+    all
+}
+
+/// Why the rule is looked at.
+#[derive(Clone, Copy, PartialEq)]
+enum Tend {
+    /// The network or a browser may have changed.
+    Fit,
+    /// The person changed which websites may open.
+    Sites,
+    /// The guard cannot hear what the rule stops, for example because an earlier version made it.
+    Renew,
+}
+
 /// Makes Windows' rule fit the settings, the browsers on this PC and the network. Returns whether anything
 /// changed.
-fn tend_http(s: &Shared) -> Result<bool> {
-    let _one = ONE_OWN_RULE.lock().unwrap();
-    let target = BlockTarget::App(HTTP_PAGES.into());
-    let x = s.settings();
-    let there = s.store().find_rule(&target)?.is_some();
-    let wanted = covered(x.http_pages, net::reach(), browsers);
-    let near = if wanted.is_empty() { vec![] } else { at_home().unwrap_or_else(|| x.http_near.clone()) };
-    if there != wanted.is_empty() && x.http_browsers == wanted && x.http_near == near {
-        return Ok(false);
+fn tend_http(s: &Shared, why: Tend) -> Result<bool> {
+    let wanted = |x: &Settings| if x.http_pages { x.http_sites.clone() } else { vec![] };
+    let changed = loop {
+        // Names can take seconds on a bad network, and other rules do not wait for that.
+        let asked = wanted(&s.settings());
+        let found = look_up(&asked);
+        let _one = ONE_OWN_RULE.lock().unwrap();
+        let target = BlockTarget::App(HTTP_PAGES.into());
+        let x = s.settings();
+        // The person changed the list in the meantime. These addresses would open a website that is off it.
+        if wanted(&x) != asked {
+            continue;
+        }
+        let there = s.store().find_rule(&target)?.is_some();
+        let wanted = covered(x.http_pages, net::reach(), browsers);
+        let near = if wanted.is_empty() { vec![] } else { at_home().unwrap_or_else(|| x.http_near.clone()) };
+        let sites = if wanted.is_empty() || x.http_sites.is_empty() { vec![] } else { left_open(&x.http_site_ips, found, why == Tend::Sites) };
+        if why != Tend::Renew && there != wanted.is_empty() && x.http_browsers == wanted && x.http_near == near && x.http_site_ips == sites {
+            break false;
+        }
+        put_http(s, wanted, near, sites)?;
+        break true;
+    };
+    if changed {
+        tell_filters(s);
     }
-    replace_rule(s, &target, (!wanted.is_empty()).then(|| Rule::Http { browsers: wanted.clone(), near: near.clone() }), None)?;
+    Ok(changed)
+}
+
+/// The caller holds the lock for LinkDeck's own rules.
+fn put_http(s: &Shared, browsers: Vec<String>, near: Vec<Near>, sites: Vec<IpAddr>) -> Result<()> {
+    let rule = (!browsers.is_empty()).then(|| Rule::Http { browsers: browsers.clone(), near: near.clone(), sites: sites.clone() });
+    replace_rule(s, &BlockTarget::App(HTTP_PAGES.into()), rule, None)?;
     s.change_settings(|x| {
-        (x.http_browsers, x.http_near) = (wanted, near);
+        (x.http_browsers, x.http_near, x.http_site_ips) = (browsers, near, sites);
         Ok(())
-    })?;
-    Ok(true)
+    })
+}
+
+/// The guard listens for what the newest filters stop. Without that, only the notices are missing.
+fn tell_filters(s: &Shared) {
+    if s.settings().websites
+        && let Err(e) = send_settings(s)
+    {
+        s.log(&format!("the guard does not know the new filters: {}", e.code.as_str()));
+    }
 }
 
 /// After a change of the network, and once after the start.
 pub fn follow_http(s: &Shared) {
+    static FIRST: AtomicBool = AtomicBool::new(true);
     if s.careful {
         return;
     }
-    match tend_http(s) {
+    let deaf = || {
+        let g = status();
+        g.running && g.websites && !g.explains
+    };
+    let why = if FIRST.swap(false, Ordering::SeqCst) && s.settings().hears_of_stops() && deaf() { Tend::Renew } else { Tend::Fit };
+    match tend_http(s, why) {
         Ok(true) => s.post(Msg::Tell(Subject::Blocking)),
         Ok(false) => {}
         Err(e) => s.log(&format!("the rule about pages without encryption stays as it is: {}", e.code.as_str())),
@@ -729,13 +822,14 @@ pub fn set_http(s: &Arc<Shared>, on: bool) -> Result<Reply> {
     };
     let before = s.settings().http_pages;
     save(on)?;
-    if let Err(e) = tend_http(s) {
+    if let Err(e) = tend_http(s, Tend::Fit) {
         save(before)?;
         // The rule can be there although the last step failed, and with the switch off nobody looks after it.
-        let _ = tend_http(s);
+        let _ = tend_http(s, Tend::Fit);
         return Err(e);
     }
     announce(s, None);
+    follow_stops(s);
     Ok(Reply::Done(
         match (on, s.settings().http_browsers.is_empty()) {
             (true, false) => "Browsers no longer open pages without encryption from the internet. Pages that are open already stay.",
@@ -745,6 +839,126 @@ pub fn set_http(s: &Arc<Shared>, on: bool) -> Result<Reply> {
         .into(),
     ))
 }
+
+/// Lets browsers open one website without encryption, or takes that back. What is below its name opens too.
+pub fn http_site(s: &Arc<Shared>, site: &str, allow: bool) -> Result<Reply> {
+    let name = site_name(site).ok_or_else(|| no_website(site))?;
+    let name = name.strip_prefix("www.").filter(|n| n.contains('.')).unwrap_or(&name).to_string();
+    let save = |allow: bool| {
+        s.change_settings(|x| {
+            let there = x.http_sites.contains(&name);
+            x.http_sites.retain(|n| *n != name);
+            if allow {
+                x.http_sites.push(name.clone());
+            }
+            x.check().map_err(|m| LdError::new(Code::BadRequest, m))?;
+            Ok(there != allow)
+        })
+    };
+    let changed = save(allow)?;
+    let on = s.settings().http_pages;
+    if changed
+        && let Err(e) = tend_http(s, Tend::Sites)
+    {
+        save(!allow)?;
+        return Err(e);
+    }
+    follow_stops(s);
+    Ok(Reply::Done(match (allow, on) {
+        (true, true) if addresses_of(&name).is_empty() => format!("{name} may open without encryption, but it has no address right now. LinkDeck looks again when you join a network."),
+        (true, true) => format!("{name} opens without encryption now. Load the page again."),
+        (true, false) => format!("{name} stays open when you block pages without encryption."),
+        (false, true) => format!("{name} no longer opens without encryption."),
+        (false, false) => format!("{name} is off the list."),
+    }))
+}
+
+/// After the setting for these websites was changed as a whole. `before` comes back if Windows' rule cannot follow.
+pub fn http_sites_changed(s: &Arc<Shared>, before: Vec<String>) -> Result<()> {
+    if let Err(e) = tend_http(s, Tend::Sites) {
+        s.change_settings(|x| {
+            x.http_sites = before;
+            Ok(())
+        })?;
+        return Err(e);
+    }
+    follow_stops(s);
+    Ok(())
+}
+
+static HEARING: AtomicBool = AtomicBool::new(false);
+
+/// One waiting thread while pages without encryption are blocked. The guard answers it when Windows stops one.
+pub fn follow_stops(s: &Arc<Shared>) {
+    if !s.settings().hears_of_stops() || s.careful || HEARING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let s = s.clone();
+    let run = move || {
+        let mut rest = 60;
+        while s.settings().hears_of_stops() {
+            match hear(&s) {
+                Ok(()) => rest = 60,
+                Err(e) => {
+                    if rest == 60 {
+                        s.log(&format!("stopped pages not heard: {}", e.code.as_str()));
+                    }
+                    std::thread::sleep(Duration::from_secs(rest));
+                    rest = (rest * 2).min(3600);
+                }
+            }
+        }
+        HEARING.store(false, Ordering::SeqCst);
+        // Somebody may have switched it on again a moment ago.
+        follow_stops(&s);
+    };
+    if std::thread::Builder::new().name("stops".into()).stack_size(256 * 1024).spawn(run).is_err() {
+        HEARING.store(false, Ordering::SeqCst);
+    }
+}
+
+fn hear(s: &Shared) -> Result<()> {
+    const DAY: u32 = 86_400;
+    let mut p = guard_pipe()?;
+    p.timeout = Some(Duration::from_secs(u64::from(DAY) + 30));
+    while s.settings().hears_of_stops() {
+        let Answer::Stopped(pages) = ask(&mut p, Request::Stopped { seconds: DAY })? else {
+            return Err(LdError::new(Code::Protocol, "The guard gave an unexpected answer."));
+        };
+        pages.into_iter().for_each(|page| stopped(s, page));
+    }
+    Ok(())
+}
+
+/// Windows stopped a page without encryption in a browser.
+fn stopped(s: &Shared, page: Stopped) {
+    let x = s.settings();
+    if covers(&x.http_sites, &page.site) {
+        // The website has another address than before, and the browser tries again in a moment.
+        let opened = {
+            let _one = ONE_OWN_RULE.lock().unwrap();
+            let x = s.settings();
+            if !x.http_pages || x.http_browsers.is_empty() || x.http_site_ips.contains(&page.ip) || !covers(&x.http_sites, &page.site) {
+                return;
+            }
+            put_http(s, x.http_browsers, x.http_near, left_open(&x.http_site_ips, (vec![page.ip], false), false))
+        };
+        match opened {
+            Ok(()) => tell_filters(s),
+            Err(e) => s.log(&format!("an allowed website stays closed: {}", e.code.as_str())),
+        }
+    } else if system::is_at_the_screen() {
+        s.post(Msg::Notice {
+            about: format!("{PAGE}{}", page.site),
+            title: format!("LinkDeck stopped {}", page.site),
+            text: "This page has no encryption, so others on the way can read and change it. Allow it only if you know the website.".into(),
+            offer: Some(Offer { label: "Allow", command: Command::HttpSite { site: page.site, allow: true } }),
+        });
+    }
+}
+
+/// What notices about stopped pages begin with. There is a limit for all of them together.
+pub const PAGE: &str = "page:";
 
 pub fn update_lists(s: &Shared) -> Result<Reply> {
     let Answer::Updated { names, networks, note } = guard(Request::UpdateLists)? else {
@@ -989,7 +1203,7 @@ fn alert(s: &Shared, a: Alert, app: &str, title: String, text: String) {
     let extra = list.len().saturating_sub(50);
     list.drain(..extra);
     s.tell(Subject::Traffic);
-    s.post(Msg::Notice { about: app.into(), title, text });
+    s.post(Msg::Notice { about: app.into(), title, text, offer: None });
 }
 
 fn first_connection(s: &Shared, app: String, to: IpAddr) {
@@ -1079,8 +1293,22 @@ mod tests {
         assert!(covered(true, Reach::SignInPage, installed).is_empty());
         assert!(covered(false, Reach::Online, || panic!("nobody needs to look")).is_empty());
         for p in browsers() {
-            assert!(broker::Request::new(Action::AddRule(Rule::Http { browsers: vec![p.clone()], near: at_home().unwrap_or_default() })).check().is_ok(), "{p}");
+            assert!(broker::Request::new(Action::AddRule(Rule::Http { browsers: vec![p.clone()], near: at_home().unwrap_or_default(), sites: vec![] })).check().is_ok(), "{p}");
         }
+    }
+
+    #[test]
+    fn an_allowed_website_keeps_its_addresses_while_they_fit() {
+        let ip = |n: u8| IpAddr::from([198, 51, 100, n]);
+        let old = [ip(1), ip(2)];
+        assert_eq!(left_open(&old, (vec![ip(2)], true), false), old, "an answer with fewer addresses changes nothing");
+        assert_eq!(left_open(&old, (vec![ip(2), ip(3)], true), false), [ip(2), ip(3)], "it has moved");
+        assert_eq!(left_open(&old, (vec![ip(3)], false), false), [ip(1), ip(2), ip(3)], "another name could not be looked up");
+        assert_eq!(left_open(&old, (vec![], false), false), old, "without a network everything stays");
+        assert_eq!(left_open(&old, (vec![ip(2)], true), true), [ip(2)], "a website that was taken off the list closes");
+        let many: Vec<IpAddr> = (0..=255).map(ip).collect();
+        let kept = left_open(&[], (many.clone(), true), false);
+        assert_eq!((kept.len(), kept.last()), (MAX_SITE_ADDRESSES, many.last()));
     }
 
     #[test]

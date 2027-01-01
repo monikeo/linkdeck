@@ -109,6 +109,8 @@ pub enum Command {
     /// is up.
     BlockEnd { target: BlockTarget, only_due: bool },
     BlockList,
+    /// Lets browsers open one website without encryption although such pages are blocked, or takes that back.
+    HttpSite { site: String, allow: bool },
     BlockPause { seconds: u64 },
     BlockResume,
     BlockClear,
@@ -117,6 +119,10 @@ pub enum Command {
     JournalDrivers,
     JournalActions,
     Report,
+    /// Looks for a new version of LinkDeck.
+    UpdateCheck,
+    /// Installs the new version, or opens its page where LinkDeck cannot.
+    UpdateGet,
     SettingsGet,
     SettingsSet { key: String, value: String },
     DeleteHistory,
@@ -139,9 +145,10 @@ impl Command {
             Self::RadioSet { .. } => "radio",
             Self::AdapterAddress { .. } | Self::AdapterConfirm | Self::AdapterRestore | Self::AdapterProfile { .. } => "adapter",
             Self::DeviceRestart { .. } | Self::DriverRollBack { .. } | Self::Fix { .. } | Self::FixFault { .. } => "repair",
-            Self::Block { .. } | Self::Unblock { .. } | Self::BlockEnd { .. } | Self::BlockPause { .. } | Self::BlockResume | Self::BlockClear | Self::GuardSet { .. } | Self::BlockUpdateLists => "block",
+            Self::Block { .. } | Self::Unblock { .. } | Self::BlockEnd { .. } | Self::HttpSite { .. } | Self::BlockPause { .. } | Self::BlockResume | Self::BlockClear | Self::GuardSet { .. } | Self::BlockUpdateLists => "block",
+            Self::UpdateCheck | Self::UpdateGet => "update",
             // Settings of the services wait for their turn too, so one never undoes the other.
-            Self::SettingsSet { key, .. } if matches!(key.as_str(), "traffic" | "websites" | "http_pages" | "bad_networks" | "allow_sites") => "block",
+            Self::SettingsSet { key, .. } if matches!(key.as_str(), "traffic" | "websites" | "http_pages" | "http_sites" | "bad_networks" | "allow_sites") => "block",
             _ => "",
         }
     }
@@ -153,12 +160,14 @@ impl Command {
             Self::BtConnect { .. } | Self::WifiConnect { .. } | Self::WifiJoin { .. } | Self::WifiPin { .. } => 14,
             Self::BtScan { seconds } => u64::from(*seconds) + 5,
             Self::Fix { .. } | Self::FixFault { .. } | Self::BlockUpdateLists | Self::Report => 120,
-            Self::NetRoute { .. } | Self::NetDevices => 60,
+            Self::NetRoute { .. } | Self::NetDevices | Self::UpdateCheck => 60,
+            // A download on a slow line, and then Windows' own question.
+            Self::UpdateGet => 900,
             // Two of these switch the guard, so the broker's own prompt may wait for a person. The third may
             // wait for a list from the internet.
             Self::SettingsSet { key, .. } if matches!(key.as_str(), "traffic" | "websites" | "bad_networks") => 150,
-            // Some settings need the helper service, which has to start first.
-            Self::SettingsSet { .. } => 30,
+            // Some settings need the helper service, which has to start first, or ask for the address of a website.
+            Self::SettingsSet { .. } | Self::HttpSite { .. } => 30,
             Self::NetPing { count, .. } => u64::from(*count) * 2 + 5,
             // The broker's own prompt waits for a person.
             Self::AdapterAddress { .. } | Self::AdapterProfile { .. } | Self::AskLocation | Self::DeviceRestart { .. } | Self::DriverRollBack { .. } | Self::Block { .. } | Self::Unblock { .. } | Self::BlockClear | Self::GuardSet { .. } => 150,
@@ -300,6 +309,8 @@ pub struct GuardStatus {
     pub aside: Option<String>,
     /// Why nothing is refused although website blocking is on. That is a fault.
     pub broken: Option<String>,
+    /// The guard hears about each page without encryption that Windows stops.
+    pub explains: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -327,7 +338,8 @@ pub enum Reply {
     Route(Vec<Hop>),
     Lookup { name: String, addresses: Vec<IpAddr>, blocked_by: Option<String>, micros: u32 },
     Neighbours(Vec<Neighbour>),
-    /// `recent` holds what the public lists refused lately, the newest first. Adult sites are never in it.
+    /// `recent` holds what the public lists refused lately, the newest first. Adult and gambling sites are never
+    /// in it.
     Blocks { rules: Vec<Rule>, guard: GuardStatus, recent: Vec<Refused> },
     Drivers(Vec<DriverRow>),
     Actions(Vec<ActionRow>),

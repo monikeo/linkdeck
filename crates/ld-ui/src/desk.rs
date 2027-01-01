@@ -36,6 +36,8 @@ pub static THEME: OnceLock<WindowTheme> = OnceLock::new();
 pub static MAIN_SEEN: AtomicBool = AtomicBool::new(false);
 /// This window replaces one that crashed, and says so once.
 pub static CAME_BACK: AtomicBool = AtomicBool::new(false);
+/// This window replaces one of the version before.
+pub static UPDATED: AtomicBool = AtomicBool::new(false);
 /// Reaches the flyout's component from another thread.
 static DOOR: Mutex<Option<ComponentCompletion<Msg>>> = Mutex::new(None);
 static LINK: OnceLock<&'static Link> = OnceLock::new();
@@ -428,6 +430,10 @@ impl Desk {
         if !self.busy.insert(key.clone()) {
             return;
         }
+        if command == Command::UpdateGet {
+            // Windows asks for an administrator, and its question has to come to the front.
+            ld_win::system::allow_window_in_front();
+        }
         let back = cx.completion();
         link().ask(command, move |r| {
             let _ = back.complete(Msg::Done(key, Box::new(r)));
@@ -643,6 +649,13 @@ impl Desk {
         let open = |s: &State| s.devices.values().find(|x| self.is_open(&screens::device_key(x))).cloned();
         let changed = self.open.is_some() && open(&n.state) != open(&self.state);
         (self.state, self.up) = (n.state, n.up);
+        if self.up == Up::Replaced {
+            // Both windows hear it, and the main one comes back.
+            if self.flyout && MAIN.with_borrow(Option::is_some) {
+                return;
+            }
+            crate::start_new((!self.flyout).then_some(self.page));
+        }
         if changed && self.seen && self.facts_again.is_none() {
             self.facts_again = Some(cx.set_timeout(FACTS_AGAIN, Msg::FactsAgain));
         }
@@ -694,6 +707,8 @@ impl Component for Desk {
         }
         let news = link().look(id);
         let sorry = || Said { number: 0, mood: Mood::Bad, text: "The window crashed and was opened again. The report under Health shows where it failed.".into(), next: None };
+        let updated = || Said { number: 0, mood: Mood::Good, text: format!("This is LinkDeck {} now.", env!("CARGO_PKG_VERSION")), next: None };
+        let once = |flag: &AtomicBool| !start.flyout && flag.swap(false, Ordering::Relaxed);
         Self {
             flyout: start.flyout,
             page: start.page.unwrap_or(Page::Devices),
@@ -707,7 +722,7 @@ impl Component for Desk {
             size: if start.flyout { 360.0 } else { WIDTH },
             look: Look::now(),
             shown: BTreeMap::new(),
-            said: (!start.flyout && CAME_BACK.swap(false, Ordering::Relaxed)).then(sorry),
+            said: once(&CAME_BACK).then(sorry).or_else(|| once(&UPDATED).then(updated)),
             confirm: None,
             consent: None,
             trial: false,

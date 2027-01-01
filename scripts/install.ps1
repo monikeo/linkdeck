@@ -85,16 +85,18 @@ try {
         Start-Sleep -Milliseconds 250
     }
     if ($busy) { throw "LinkDeck still runs for a signed-in user ($(($busy.Name | Sort-Object -Unique) -join ', ')). Quit it from its icon beside the clock, then start this script again." }
+    # An update from the window that a power cut stopped would otherwise bring its old files back later.
+    Remove-Item (Join-Path $folder 'update.undo') -Force -ErrorAction SilentlyContinue
     foreach ($p in $programs) { Move-Item -LiteralPath (Join-Path $folder "$p.new") -Destination (Join-Path $folder $p) -Force }
+    # Before the guard starts again, because Windows gives it its rights at the start.
+    & (Join-Path $folder 'ld-broker.exe') install
+    if ($LASTEXITCODE) { throw 'The services were not installed.' }
 }
 finally {
     Remove-Item (Join-Path $folder '*.new') -Force -ErrorAction SilentlyContinue
     # Website lookups go through the guard while it is on, so it must never stay stopped.
     if ($guarding) { Start-Service LinkDeckGuard }
 }
-
-& (Join-Path $folder 'ld-broker.exe') install
-if ($LASTEXITCODE) { throw 'The services were not installed.' }
 
 foreach ($extra in 'uninstall.ps1', '..\LICENSE', 'LICENSE') {
     $file = Join-Path $PSScriptRoot $extra

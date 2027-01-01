@@ -10,9 +10,23 @@ use windows::Win32::System::Registry::*;
 use windows::Win32::System::RemoteDesktop::*;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{HSTRING, h};
+use windows::core::{HSTRING, PWSTR, h};
 
 use crate::util::Ctx;
+
+/// Whether this person is at the PC now, and not another one who signed in as well.
+pub fn is_at_the_screen() -> bool {
+    let (mut p, mut n) = (PWSTR::null(), 0);
+    // SAFETY: Windows allocates the answer, which is read once and then freed.
+    unsafe {
+        if WTSQuerySessionInformationW(None, WTS_CURRENT_SESSION, WTSConnectState, &mut p, &mut n).is_err() {
+            return true;
+        }
+        let state = p.0.cast::<WTS_CONNECTSTATE_CLASS>().read_unaligned();
+        WTSFreeMemory(p.0.cast());
+        state == WTSActive
+    }
+}
 
 pub fn now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
@@ -279,6 +293,37 @@ pub fn is_admin() -> bool {
         let t = crate::util::Handle(t);
         let (mut e, mut n) = (TOKEN_ELEVATION::default(), 0);
         GetTokenInformation(t.0, TokenElevation, Some((&raw mut e).cast()), size_of::<TOKEN_ELEVATION>() as u32, &mut n).is_ok() && e.TokenIsElevated != 0
+    }
+}
+
+/// Starts a program with administrator rights, after Windows asked the person, and waits for its end. Returns
+/// its exit code.
+pub fn run_as_admin(program: &std::path::Path, arguments: &str) -> Result<u32> {
+    use windows::Win32::UI::Shell::*;
+    let (file, arguments) = (HSTRING::from(program), HSTRING::from(arguments));
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        // Without the window that the person just used, the question could wait behind it.
+        hwnd: unsafe { GetForegroundWindow() },
+        lpVerb: windows::core::PCWSTR(h!("runas").as_ptr()),
+        lpFile: windows::core::PCWSTR(file.as_ptr()),
+        lpParameters: windows::core::PCWSTR(arguments.as_ptr()),
+        nShow: SW_HIDE.0,
+        ..Default::default()
+    };
+    // SAFETY: the texts outlive the call, and the process handle is closed by `Handle`.
+    unsafe {
+        match ShellExecuteExW(&mut info) {
+            // 1223: the person said no, or nobody answered.
+            Err(e) if e.code().0 as u32 & 0xFFFF == 1223 => return Err(LdError::new(Code::Cancelled, "Windows did not get your permission, so nothing was changed.")),
+            r => r.ctx("start a program with administrator rights")?,
+        }
+        let process = crate::util::Handle(info.hProcess);
+        WaitForSingleObject(process.0, INFINITE);
+        let mut code = 0;
+        GetExitCodeProcess(process.0, &mut code).ctx("learn how the program ended")?;
+        Ok(code)
     }
 }
 

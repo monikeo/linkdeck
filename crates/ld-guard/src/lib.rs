@@ -6,21 +6,23 @@ mod lists;
 pub mod message;
 mod resolver;
 mod server;
+mod stops;
 mod traffic;
 
+use ld_core::blocklist::asked_by_itself;
 use ld_core::command::GuardStatus;
 use ld_core::rules::Reach;
 use ld_core::traffic::Seen;
 use ld_core::{Code, LdError, Result};
 use ld_ipc::broker::{self, Action, AdapterChange};
-use ld_ipc::guard::{Answer, Call, Config, Request, Response};
+use ld_ipc::guard::{Answer, Call, Config, Request, Response, Stopped};
 use ld_ipc::{MAJOR, recv, send};
 use ld_win::etw::Trace;
 use ld_win::net::{self, Adapter, AdapterKind};
 use ld_win::pipe::{self, Pipe};
 use ld_win::process::NameCache;
 use ld_win::system::now;
-use ld_win::{http, netcfg, service};
+use ld_win::{http, netcfg, service, wfp};
 use lists::{Lists, wanted};
 use resolver::{Place, Resolver};
 use server::Server;
@@ -31,7 +33,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use traffic::{Batch, Traffic};
+use stops::Stops;
+use traffic::Traffic;
 
 const FILE: &str = "guard.toml";
 /// Where Windows asks for names. Only the guard on this port is in use, so only that one repairs anything.
@@ -48,6 +51,9 @@ pub struct Guard {
     server: Mutex<Option<Running>>,
     trace: Mutex<Option<Trace>>,
     traffic: Arc<Traffic>,
+    /// Hears from Windows when it stops a page without encryption, with the filters it stands for.
+    watch: Mutex<Option<(wfp::Watch, Vec<u64>)>>,
+    stops: Arc<Stops>,
     lists: Mutex<Lists>,
     /// When lookups were sent here again lately.
     repairs: Mutex<Vec<Instant>>,
@@ -76,6 +82,8 @@ impl Guard {
             server: Mutex::default(),
             trace: Mutex::default(),
             traffic: Arc::default(),
+            watch: Mutex::default(),
+            stops: Arc::default(),
             lists: Mutex::new(Lists { folder: folder.into(), fetch: Box::new(http::get) }),
             repairs: Mutex::default(),
             look,
@@ -151,6 +159,7 @@ impl Guard {
             _ => {}
         }
         drop(trace);
+        self.watch_stops(if new.websites { &new.http_filters } else { &[] });
 
         if *current != new {
             if keep {
@@ -160,6 +169,28 @@ impl Guard {
             let _ = self.wake_lists.send(());
         }
         Ok(())
+    }
+
+    /// Listens for what these filters stop. Without the right to do so, for example right after the PC started,
+    /// blocking goes on and only the notices are missing. The next change of the settings tries again.
+    fn watch_stops(&self, filters: &[u64]) {
+        let mut watch = self.watch.lock().unwrap();
+        if watch.as_ref().is_none_or(|w| w.1 != filters) {
+            *watch = None;
+            if !filters.is_empty() {
+                let (stops, names) = (self.stops.clone(), self.names.clone());
+                let tell = move |ip: IpAddr| {
+                    // Without a name there is nothing to say and nothing to allow.
+                    if let Some((ip, site)) = names.sites(&[ip]).pop()
+                        && !asked_by_itself(&site)
+                    {
+                        stops.add(Stopped { site, ip });
+                    }
+                };
+                *watch = wfp::Watch::new(filters, tell).ok().map(|w| (w, filters.to_vec()));
+            }
+        }
+        self.stops.set_on(watch.is_some());
     }
 
     /// Writes next to the old file and then swaps, so a power cut leaves one whole file.
@@ -329,12 +360,14 @@ impl Guard {
             lists_late: websites && self.names.list_missing() && self.list_missing.load(Ordering::SeqCst),
             paused_until: self.names.paused_until(),
             aside: self.names.aside().filter(|_| websites),
+            explains: self.watch.lock().unwrap().is_some(),
         }
     }
 
     /// Talks to one caller until it leaves.
     pub fn talk(&self, mut p: Pipe) {
         let (mut seen, mut last) = (Seen::new(), Instant::now());
+        let session = p.peer().map_or(0, |x| x.session);
         p.timeout = Some(Duration::from_secs(120));
         while let Ok((major, request)) = recv::<Call>(&mut p) {
             let mut batch = None;
@@ -348,15 +381,19 @@ impl Guard {
                     Ok(Answer::Rates { millis, programs: self.traffic.since(&mut seen), fresh: vec![] })
                 }
                 Request::Next { seconds } => {
-                    let b: Batch = if seconds == 0 {
+                    batch = if seconds == 0 {
                         self.catch_up();
-                        self.traffic.take()
+                        Some(self.traffic.take())
                     } else {
                         self.traffic.wait(Duration::from_secs(seconds.min(3600).into()))
                     };
-                    let answer = Answer::Rates { millis: 0, programs: b.programs.clone(), fresh: b.fresh.clone() };
-                    batch = Some(b);
-                    Ok(answer)
+                    // An agent rests after an error. An empty answer would bring it back at once.
+                    let b = batch.as_ref().ok_or_else(|| LdError::new(Code::Busy, "Another signed-in person's LinkDeck counts the traffic."));
+                    b.map(|b| Answer::Rates { millis: 0, programs: b.programs.clone(), fresh: b.fresh.clone() })
+                }
+                Request::Stopped { seconds } => {
+                    let pages = self.stops.wait(session, Duration::from_secs(seconds.min(86_400).into()));
+                    pages.map(Answer::Stopped).ok_or_else(|| LdError::new(Code::Busy, "Another LinkDeck of the same person waits for stopped pages."))
                 }
                 other => self.answer(other),
             };
@@ -396,7 +433,7 @@ impl Guard {
             Request::Check(name) => Ok(Answer::Blocked(self.names.blocked_by(&name))),
             Request::Recent => Ok(Answer::Recent(self.names.refused())),
             Request::Sites(ips) => Ok(Answer::Sites(self.names.sites(&ips))),
-            Request::Rates | Request::Next { .. } => Err(LdError::new(Code::Protocol, "That request belongs to an open connection.")),
+            Request::Rates | Request::Next { .. } | Request::Stopped { .. } => Err(LdError::new(Code::Protocol, "That request belongs to an open connection.")),
         }
     }
 
@@ -404,6 +441,7 @@ impl Guard {
     pub fn stop(&self) {
         *self.server.lock().unwrap() = None;
         *self.trace.lock().unwrap() = None;
+        self.watch_stops(&[]);
         self.names.keep_lists(&[]);
     }
 }
@@ -535,6 +573,19 @@ mod tests {
         assert!(saved(&f, true).is_err(), "half a file");
         std::fs::write(f.join(FILE), toml::to_string(&Config { websites: true, ..Default::default() }).unwrap()).unwrap();
         assert!(saved(&f, true).unwrap().websites);
+        std::fs::remove_dir_all(&f).unwrap();
+    }
+
+    #[test]
+    fn blocking_works_without_the_right_to_explain_it() {
+        let f = folder("explain");
+        let g = Guard::start(&f, 0).unwrap();
+        // Windows gives this right to administrators and to the installed guard. This test may run as either.
+        g.answer(Request::Configure(Config { websites: true, http_filters: vec![1, 2], ..Default::default() })).unwrap();
+        assert!(g.status().websites);
+        g.answer(Request::Configure(Config { websites: false, http_filters: vec![1, 2], ..Default::default() })).unwrap();
+        assert!(!g.status().explains, "without lookups there are no names to tell");
+        g.stop();
         std::fs::remove_dir_all(&f).unwrap();
     }
 

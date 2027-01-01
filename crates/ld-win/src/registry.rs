@@ -100,6 +100,18 @@ pub fn number_install() -> Result<()> {
     write(INSTALL, &(now.as_micros() as i64).max(1).to_string())
 }
 
+/// Writes the version of this program where “Installed apps” shows it. Nothing happens without that entry.
+pub fn note_version(version: &str) -> Result<()> {
+    const ENTRY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\LinkDeck";
+    if machine(ENTRY, "DisplayName").is_none() {
+        return Ok(());
+    }
+    let data = wide(version);
+    // SAFETY: the data length is given in bytes and includes the NUL.
+    let rc = unsafe { RegSetKeyValueW(HKEY_LOCAL_MACHINE, &HSTRING::from(ENTRY), h!("DisplayVersion"), REG_SZ.0, Some(data.as_ptr().cast()), (data.len() * 2) as u32) };
+    win32(rc.0, "note the new version")
+}
+
 pub fn write(name: &str, value: &str) -> Result<()> {
     let data = wide(value);
     // SAFETY: the data length is given in bytes and includes the NUL.

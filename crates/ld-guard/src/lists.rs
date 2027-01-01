@@ -42,7 +42,7 @@ const fn list(topic: Topic, level: &'static str, file: &'static str, part: &'sta
     Source { topic, level, file, part, fewest }
 }
 
-pub const ALL: [Source; 9] = [
+pub const ALL: [Source; 11] = [
     list(Topic::Threats, "small", "names-mini", "tif.mini", 10_000),
     list(Topic::Threats, "medium", "names-medium", "tif.medium", 10_000),
     list(Topic::Threats, "full", "names-full", "tif", 10_000),
@@ -52,6 +52,9 @@ pub const ALL: [Source; 9] = [
     list(Topic::Adult, "", "adult", "nsfw", 10_000),
     list(Topic::Search, "", "search", "nosafesearch", 30),
     list(Topic::Around, "", "around", "doh", 1_000),
+    // The full list has six times as many names and is mostly made of copies that nobody visits.
+    list(Topic::Gambling, "", "gambling", "gambling.medium", 10_000),
+    list(Topic::Social, "", "social", "social", 1_000),
 ];
 
 impl Source {
@@ -84,7 +87,15 @@ pub fn wanted(c: &Config) -> Vec<Source> {
         AdsLevel::Strong => Some("strong"),
     };
     let on = |yes: bool| yes.then_some("");
-    let levels = [(Topic::Threats, threats), (Topic::Ads, ads), (Topic::Adult, on(c.adult)), (Topic::Search, on(c.safe_search)), (Topic::Around, on(c.around))];
+    let levels = [
+        (Topic::Threats, threats),
+        (Topic::Ads, ads),
+        (Topic::Adult, on(c.adult)),
+        (Topic::Gambling, on(c.gambling)),
+        (Topic::Social, on(c.social)),
+        (Topic::Search, on(c.safe_search)),
+        (Topic::Around, on(c.around)),
+    ];
     ALL.into_iter().filter(|s| levels.contains(&(s.topic, Some(s.level)))).collect()
 }
 
@@ -323,8 +334,9 @@ mod tests {
     #[test]
     fn settings_choose_the_lists() {
         let chosen = |c: Config| wanted(&c).iter().map(|s| s.part).collect::<Vec<_>>();
-        let all = Config { websites: true, threats: ListSize::Medium, ads: AdsLevel::Strong, adult: true, safe_search: true, around: true, ..Default::default() };
-        assert_eq!(chosen(all.clone()), ["tif.medium", "pro", "nsfw", "nosafesearch", "doh"]);
+        let all = Config { websites: true, threats: ListSize::Medium, ads: AdsLevel::Strong, adult: true, gambling: true, social: true, safe_search: true, around: true, ..Default::default() };
+        assert_eq!(chosen(all.clone()), ["tif.medium", "pro", "nsfw", "nosafesearch", "doh", "gambling.medium", "social"]);
+        assert_eq!(chosen(Config { websites: true, social: true, ..Default::default() }), ["social"]);
         assert!(chosen(Config { websites: false, ..all }).is_empty());
         assert!(chosen(Config { websites: true, ..Default::default() }).is_empty());
         assert_eq!(ALL[4].label(), "the list of ads and trackers (HaGeZi, normal)");

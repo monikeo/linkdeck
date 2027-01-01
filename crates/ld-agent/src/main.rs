@@ -14,6 +14,7 @@ mod services;
 mod server;
 mod shared;
 mod undo;
+mod update;
 mod wifi;
 
 use engine::Msg;
@@ -50,11 +51,13 @@ fn come_back(crashes: usize) {
 }
 
 fn start() -> Result<()> {
-    let after_crash = std::env::args().any(|a| a == AFTER_CRASH);
-    let listener = claim(Duration::from_secs(if after_crash { 30 } else { 0 }))?;
+    let has = |flag: &str| std::env::args().any(|a| a == flag);
+    let (after_crash, after_update) = (has(AFTER_CRASH), has(update::AFTER));
+    let listener = claim(Duration::from_secs(if after_crash || after_update { 30 } else { 0 }))?;
     let (tx, rx) = channel();
     let shared = Shared::open(tx.clone())?;
     shared.log(match (after_crash, shared.careful) {
+        _ if after_update => "started after an update",
         (true, _) => "started again after a crash",
         (_, true) => "started carefully after several crashes",
         _ => "started",

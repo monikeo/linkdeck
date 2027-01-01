@@ -83,7 +83,7 @@ pub fn act(action: Action, held: &Held) -> Result<Answer> {
                 Rule::Address(ip) => e.block_address(ip),
                 Rule::Range(r) => e.block_ranges("LinkDeck: block range", &[r]),
                 Rule::BadNetworks(list) => e.block_ranges("LinkDeck: known bad networks", &list),
-                Rule::Http(browsers) => e.block_http(&browsers),
+                Rule::Http { browsers, near } => e.block_http(&browsers, &near),
             }
             .map(Answer::Rules)
         }

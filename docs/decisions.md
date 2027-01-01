@@ -117,10 +117,9 @@ Where the program differs from the design document, or fills a gap in it. One sh
 68. **The first day of counting brings no notices about new programs.** It used to be the first hour, or only two minutes when counting began just before the full hour. Then every usual program was reported as new.
 69. **The agent waits in the guard, not in a loop.** With criminal networks blocked and traffic not counted, the guard answered at once with nothing, and the agent asked again at once, without end. Now the guard keeps the question until there is something to say.
 70. **The rule about pages without encryption looks for the program behind a connection.** Antivirus and VPN programs that check web pages take over the browser's connections. The browser then only talks to this PC, so a filter for "this browser on port 80" never matched, and the switch said "on" while every page still opened. NordVPN's Threat Protection did this on the test PC. Windows also knows which program asked first, and the filter now uses that. Blocking a program or an address was not affected.
+71. **Devices at home stay open, even if their addresses look like the internet.** Some providers give every device a public address, and most IPv6 networks do. The rule about pages without encryption took such a router for a website. It now leaves out the networks this PC is part of, and LinkDeck renews it when you join another one. A network tells its own size, so only small ones count: up to 4096 IPv4 addresses, or one IPv6 network. The addresses are cut out of the rule. A second rule that lets them through would also let a browser through that you blocked.
 
 ## Not built yet
-
-- Devices at home in the rule about pages without encryption, on a network that gives them public addresses. Some providers and most IPv6 networks do. The rule takes such a device for a website and blocks its page.
 
 - Exceptions for single sites in the rule about pages without encryption. Until then, "Pause all blocking" lifts it for ten minutes.
 - A password for the blocking switches. It would need a second Windows account to mean anything.

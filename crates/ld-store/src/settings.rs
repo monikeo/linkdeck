@@ -104,6 +104,13 @@ mod tests {
     }
 
     #[test]
+    fn a_network_survives_the_file() {
+        let s = Settings { http_near: vec![("203.0.113.0".parse().unwrap(), 24), ("2001:db8::".parse().unwrap(), 64)], ..Default::default() };
+        let text = toml::to_string(&s).unwrap();
+        assert_eq!(toml::from_str::<Settings>(&text).unwrap(), s, "{text}");
+    }
+
+    #[test]
     fn every_kind_of_blocking_is_off_until_somebody_chooses_it() {
         let mut s = Settings::default();
         assert!(!s.uses_lists() && !s.http_pages && !s.websites);

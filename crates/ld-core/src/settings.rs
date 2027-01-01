@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! What the user chose. The agent keeps it in a file, and every window sees it as part of the state.
 
-use crate::blocklist::{AdsLevel, ListSize, YouTube};
+use crate::blocklist::{AdsLevel, ListSize, Near, YouTube};
 use crate::bluetooth::QualityChoice;
 use crate::ethernet::WhenCabled;
 use serde::{Deserialize, Serialize};
@@ -45,6 +45,8 @@ pub struct Settings {
     pub http_pages: bool,
     /// The browsers that Windows' rule about such pages names now, to notice a new or a removed one.
     pub http_browsers: Vec<String>,
+    /// The networks with public addresses that this rule leaves open now, because this PC is part of them.
+    pub http_near: Vec<Near>,
     /// The published list of address ranges run by criminals.
     pub bad_networks: bool,
     /// Websites that are never blocked, whatever a list says.
@@ -82,6 +84,7 @@ impl Default for Settings {
             ways_around: false,
             http_pages: false,
             http_browsers: vec![],
+            http_near: vec![],
             bad_networks: false,
             allow_sites: vec![],
             name_server: String::new(),
@@ -110,6 +113,7 @@ impl Settings {
         (self.adult_sites, self.safe_search, self.ways_around) = (false, false, false);
         (self.http_pages, self.bad_networks) = (false, false);
         self.http_browsers.clear();
+        self.http_near.clear();
     }
 
     /// Refuses values that have the right type and still make no sense.

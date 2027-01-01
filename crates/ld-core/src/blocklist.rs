@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::hash::{BuildHasher, RandomState};
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 /// How much of the public list of malware and scam sites to use.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -166,6 +166,87 @@ pub const PUBLIC: [(Ipv4Addr, Ipv4Addr); 7] = [
     (Ipv4Addr::new(192, 169, 0, 0), Ipv4Addr::new(223, 255, 255, 255)),
 ];
 
+/// Every IPv6 address on the internet, and the IPv4 ones that a phone network reaches through IPv6.
+const PUBLIC6: [(Ipv6Addr, Ipv6Addr); 2] = [
+    (Ipv6Addr::new(0x64, 0xff9b, 0, 0, 0, 0, 0, 0), Ipv6Addr::new(0x64, 0xff9b, 0, 0, 0, 0, 0xffff, 0xffff)),
+    (Ipv6Addr::new(0x2000, 0, 0, 0, 0, 0, 0, 0), Ipv6Addr::new(0x3fff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff)),
+];
+
+/// A network that this PC is part of: its first address, and how many bits all addresses in it share.
+pub type Near = (IpAddr, u8);
+
+/// A first and a last address, as numbers.
+type Span = (u128, u128);
+
+/// The same with real addresses, in order.
+type Ranges<A> = Vec<(A, A)>;
+
+/// Whether a network is small enough to be one at home: up to 4096 IPv4 addresses, or one IPv6 network. Each
+/// network tells its own size, and one that claims to be huge must not make half of the internet look near.
+pub fn near_ok(n: &Near) -> bool {
+    match n.0 {
+        IpAddr::V4(_) => (20..32).contains(&n.1),
+        IpAddr::V6(_) => (64..128).contains(&n.1),
+    }
+}
+
+/// The networks around these addresses whose devices look like the internet, because their addresses are
+/// public. A usual home network has none.
+pub fn near_networks(addresses: impl IntoIterator<Item = (IpAddr, u8)>) -> Vec<Near> {
+    let public = |ip| match ip {
+        IpAddr::V4(a) => PUBLIC.iter().any(|(from, to)| (*from..=*to).contains(&a)),
+        IpAddr::V6(a) => PUBLIC6.iter().any(|(from, to)| (*from..=*to).contains(&a)),
+    };
+    let mut all: Vec<Near> = addresses
+        .into_iter()
+        .filter(|n| near_ok(n) && public(n.0))
+        .map(|n| {
+            let first = span(&n).0;
+            (if n.0.is_ipv4() { Ipv4Addr::from_bits(first as u32).into() } else { Ipv6Addr::from_bits(first).into() }, n.1)
+        })
+        .collect();
+    all.sort_unstable();
+    all.dedup();
+    all.truncate(16);
+    all
+}
+
+fn span(n: &Near) -> Span {
+    let (ip, size) = match n.0 {
+        IpAddr::V4(a) => (a.to_bits().into(), 32),
+        IpAddr::V6(a) => (a.to_bits(), 128),
+    };
+    // `near_ok` keeps this at 64 bits or fewer.
+    let rest = (1 << (size - n.1)) - 1;
+    (ip & !rest, ip | rest)
+}
+
+/// What is left of `all` without `holes`.
+fn without(all: Vec<Span>, holes: &[Span]) -> Vec<Span> {
+    holes.iter().fold(all, |left, &(from, to)| {
+        left.into_iter()
+            .flat_map(|(a, b)| {
+                if to < a || b < from {
+                    return [Some((a, b)), None];
+                }
+                [(a < from).then(|| (a, from - 1)), (to < b).then(|| (to + 1, b))]
+            })
+            .flatten()
+            .collect()
+    })
+}
+
+/// Every public IPv4 and IPv6 address except the ones near this PC, as ranges from the first to the last one.
+pub fn internet(near: &[Near]) -> (Ranges<Ipv4Addr>, Ranges<Ipv6Addr>) {
+    let holes = |v4: bool| near.iter().filter(|n| n.0.is_ipv4() == v4 && near_ok(n)).map(span).collect::<Vec<_>>();
+    let four = without(PUBLIC.iter().map(|(a, b)| (a.to_bits().into(), b.to_bits().into())).collect(), &holes(true));
+    let six = without(PUBLIC6.iter().map(|(a, b)| (a.to_bits(), b.to_bits())).collect(), &holes(false));
+    (
+        four.into_iter().map(|(a, b)| (Ipv4Addr::from_bits(a as u32), Ipv4Addr::from_bits(b as u32))).collect(),
+        six.into_iter().map(|(a, b)| (Ipv6Addr::from_bits(a), Ipv6Addr::from_bits(b))).collect(),
+    )
+}
+
 pub fn normalize(name: &str) -> String {
     name.trim().trim_end_matches('.').to_ascii_lowercase()
 }
@@ -314,6 +395,40 @@ mod tests {
             assert!(!public(a), "{a}");
         }
         assert!(PUBLIC.windows(2).all(|w| w[0].1 < w[1].0), "in order, and none overlaps the next");
+        assert!(PUBLIC6.windows(2).all(|w| w[0].1 < w[1].0));
+    }
+
+    #[test]
+    fn devices_near_this_pc_are_not_the_internet() {
+        let n = |a: &str, p| (a.parse::<IpAddr>().unwrap(), p);
+        let near = near_networks([n("192.168.1.20", 24), n("203.0.113.76", 24), n("203.0.113.77", 24), n("fe80::1", 64), n("2001:db8:1:2::77", 64), n("2001:db8:1:2::77", 128), n("198.51.100.7", 8)]);
+        assert_eq!(near, [n("203.0.113.0", 24), n("2001:db8:1:2::", 64)], "only public ones, each once, and none that claims to be huge");
+
+        let (four, six) = internet(&near);
+        let public = |a: &str| match a.parse().unwrap() {
+            IpAddr::V4(a) => four.iter().any(|(from, to)| (*from..=*to).contains(&a)),
+            IpAddr::V6(a) => six.iter().any(|(from, to)| (*from..=*to).contains(&a)),
+        };
+        for a in ["203.0.113.0", "203.0.113.1", "203.0.113.255", "192.168.1.1", "2001:db8:1:2::", "2001:db8:1:2:ffff:ffff:ffff:ffff", "fe80::1", "fd00::1"] {
+            assert!(!public(a), "{a}");
+        }
+        for a in ["203.0.112.255", "203.0.114.0", "1.0.0.0", "223.255.255.255", "2001:db8:1:1:ffff:ffff:ffff:ffff", "2001:db8:1:3::", "2000::", "3fff:ffff::1", "64:ff9b::102:304"] {
+            assert!(public(a), "{a}");
+        }
+    }
+
+    #[test]
+    fn a_network_at_the_edge_leaves_whole_ranges() {
+        let near = |a: &str, p| vec![(a.parse::<IpAddr>().unwrap(), p)];
+        assert_eq!(internet(&[]).0, PUBLIC);
+        assert_eq!(internet(&[]).1, PUBLIC6);
+        let first = internet(&near("1.0.0.0", 24)).0;
+        assert_eq!((first.len(), first[0].0), (PUBLIC.len(), Ipv4Addr::new(1, 0, 1, 0)));
+        let last = internet(&near("223.255.240.0", 20)).0;
+        assert_eq!((last.len(), last[6].1), (PUBLIC.len(), Ipv4Addr::new(223, 255, 239, 255)));
+        assert_eq!(internet(&near("10.0.0.0", 24)).0, PUBLIC, "a network that is no part of the internet changes nothing");
+        assert_eq!(internet(&near("203.0.113.0", 4)).0, PUBLIC, "neither does one that is too large");
+        assert_eq!(without(vec![(5, 9)], &[(0, 20)]), [], "nothing is left");
     }
 
     #[test]

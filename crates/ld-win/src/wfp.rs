@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Block rules in the Windows Filtering Platform. Windows enforces them with every LinkDeck process closed.
 
-use ld_core::blocklist::{PUBLIC, Range};
+use ld_core::blocklist::{Near, Range, internet};
 use ld_core::{Code, LdError, Result};
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::IpAddr;
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::NetworkManagement::WindowsFilteringPlatform::*;
 use windows::Win32::System::Rpc::RPC_C_AUTHN_WINNT;
@@ -166,17 +166,21 @@ impl Engine {
     }
 
     /// Stops these browsers from opening pages without encryption (port 80) on the internet. Everything at home
-    /// stays open. Conditions on one field are alternatives, and those on different fields must all be true.
-    pub fn block_http(&self, browsers: &[String]) -> Result<Vec<u64>> {
+    /// stays open, and so does everything in the networks `near` this PC. They are left out of the rule. A second
+    /// rule that lets them through would also let a program through that the person has blocked. Conditions on one
+    /// field are alternatives, and those on different fields must all be true.
+    pub fn block_http(&self, browsers: &[String], near: &[Near]) -> Result<Vec<u64>> {
         // A browser can be uninstalled at any moment. The others still count.
         let apps: Vec<AppId> = browsers.iter().filter_map(|p| AppId::of(p).ok()).collect();
         if apps.is_empty() {
             return Err(LdError::new(Code::NotFound, "None of these browsers is on this PC any more."));
         }
         let number = |n: u32| FWP_VALUE0 { r#type: FWP_UINT32, Anonymous: FWP_VALUE0_0 { uint32: n } };
-        let mut v4: Vec<FWP_RANGE0> = PUBLIC.iter().map(|(from, to)| FWP_RANGE0 { valueLow: number(from.to_bits()), valueHigh: number(to.to_bits()) }).collect();
-        // Every public IPv6 address, and the public IPv4 ones that a phone network reaches through IPv6.
-        let mut v6 = [("2000::", 3), ("64:ff9b::", 96)].map(|(a, n)| FWP_V6_ADDR_AND_MASK { addr: a.parse::<Ipv6Addr>().map(|a| a.octets()).unwrap_or_default(), prefixLength: n });
+        let (four, six) = internet(near);
+        let mut v4: Vec<FWP_RANGE0> = four.iter().map(|(from, to)| FWP_RANGE0 { valueLow: number(from.to_bits()), valueHigh: number(to.to_bits()) }).collect();
+        let mut ends: Vec<_> = six.iter().map(|(from, to)| [from, to].map(|a| FWP_BYTE_ARRAY16 { byteArray16: a.octets() })).collect();
+        let long = |a: &mut FWP_BYTE_ARRAY16| FWP_VALUE0 { r#type: FWP_BYTE_ARRAY16_TYPE, Anonymous: FWP_VALUE0_0 { byteArray16: a } };
+        let mut v6: Vec<FWP_RANGE0> = ends.iter_mut().map(|[from, to]| FWP_RANGE0 { valueLow: long(from), valueHigh: long(to) }).collect();
 
         let mut base: Vec<_> = apps.iter().map(AppId::behind).collect();
         base.push(when(FWPM_CONDITION_IP_PROTOCOL, FWP_UINT8, FWP_CONDITION_VALUE0_0 { uint8: 6 }));
@@ -184,7 +188,7 @@ impl Engine {
         let mut on_v4 = base.clone();
         on_v4.extend(v4.iter_mut().map(|r| when(FWPM_CONDITION_IP_REMOTE_ADDRESS, FWP_RANGE_TYPE, FWP_CONDITION_VALUE0_0 { rangeValue: r })));
         let mut on_v6 = base;
-        on_v6.extend(v6.iter_mut().map(|m| when(FWPM_CONDITION_IP_REMOTE_ADDRESS, FWP_V6_ADDR_MASK, FWP_CONDITION_VALUE0_0 { v6AddrMask: m })));
+        on_v6.extend(v6.iter_mut().map(|r| when(FWPM_CONDITION_IP_REMOTE_ADDRESS, FWP_RANGE_TYPE, FWP_CONDITION_VALUE0_0 { rangeValue: r })));
         self.transaction(|| {
             self.prepare()?;
             let title = "LinkDeck: pages without encryption";

@@ -3,7 +3,7 @@
 
 use crate::engine::Msg;
 use crate::shared::Shared;
-use ld_core::blocklist::{Range, normalize, valid_name};
+use ld_core::blocklist::{Near, Range, near_networks, normalize, valid_name};
 use ld_core::command::{BlockTarget, Connection, GuardStatus, Reply, Rule as Row};
 use ld_core::traffic::{Alert, Bytes, short_name, unusual_upload};
 use ld_core::model::Subject;
@@ -334,6 +334,7 @@ pub fn forget_lost_rules(s: &Shared) {
     let rules = |x: &mut ld_core::settings::Settings| {
         (x.bad_networks, x.http_pages) = (false, false);
         x.http_browsers.clear();
+        x.http_near.clear();
         Ok(())
     };
     if let Err(e) = s.change_settings(rules) {
@@ -675,6 +676,14 @@ fn covered(on: bool, reach: Reach, installed: impl FnOnce() -> Vec<String>) -> V
     if on && reach != Reach::SignInPage { installed() } else { vec![] }
 }
 
+/// The networks this PC is part of whose devices have public addresses, such as the router's own page.
+/// `None` without a network, because then nothing has to change yet.
+fn at_home() -> Option<Vec<Near>> {
+    let mut all = net::adapters().ok()?;
+    all.retain(|a| a.up && matches!(a.kind, AdapterKind::Wifi | AdapterKind::Ethernet) && !a.gateways.is_empty());
+    (!all.is_empty()).then(|| near_networks(all.into_iter().flat_map(|a| a.addresses)))
+}
+
 /// Makes Windows' rule fit the settings, the browsers on this PC and the network. Returns whether anything
 /// changed.
 fn tend_http(s: &Shared) -> Result<bool> {
@@ -683,12 +692,13 @@ fn tend_http(s: &Shared) -> Result<bool> {
     let x = s.settings();
     let there = s.store().find_rule(&target)?.is_some();
     let wanted = covered(x.http_pages, net::reach(), browsers);
-    if there != wanted.is_empty() && x.http_browsers == wanted {
+    let near = if wanted.is_empty() { vec![] } else { at_home().unwrap_or_else(|| x.http_near.clone()) };
+    if there != wanted.is_empty() && x.http_browsers == wanted && x.http_near == near {
         return Ok(false);
     }
-    replace_rule(s, &target, (!wanted.is_empty()).then(|| Rule::Http(wanted.clone())), None)?;
+    replace_rule(s, &target, (!wanted.is_empty()).then(|| Rule::Http { browsers: wanted.clone(), near: near.clone() }), None)?;
     s.change_settings(|x| {
-        x.http_browsers = wanted;
+        (x.http_browsers, x.http_near) = (wanted, near);
         Ok(())
     })?;
     Ok(true)
@@ -1069,7 +1079,7 @@ mod tests {
         assert!(covered(true, Reach::SignInPage, installed).is_empty());
         assert!(covered(false, Reach::Online, || panic!("nobody needs to look")).is_empty());
         for p in browsers() {
-            assert!(broker::Request::new(Action::AddRule(Rule::Http(vec![p.clone()]))).check().is_ok(), "{p}");
+            assert!(broker::Request::new(Action::AddRule(Rule::Http { browsers: vec![p.clone()], near: at_home().unwrap_or_default() })).check().is_ok(), "{p}");
         }
     }
 

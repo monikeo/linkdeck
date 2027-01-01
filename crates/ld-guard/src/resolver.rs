@@ -319,10 +319,10 @@ impl Resolver {
         self.paused_until().is_none() && self.place.read().unwrap().aside.is_none()
     }
 
-    /// Remembers what was refused, so the person can find a site that a list broke. In memory only. What
-    /// somebody tried to open there is nobody's business, so adult sites and searches are never noted.
+    /// Remembers what was refused, so the person can find a site that a list broke. In memory only. Adult sites,
+    /// gambling and searches are never noted.
     fn note(&self, name: &str, topic: Topic) {
-        if !matches!(topic, Topic::Threats | Topic::Ads) || self.is_adult(name) {
+        if !matches!(topic, Topic::Threats | Topic::Ads | Topic::Social) || self.is_private(name) {
             return;
         }
         let mut all = self.refused.lock().unwrap();
@@ -332,16 +332,16 @@ impl Resolver {
         all.truncate(MAX_REFUSED);
     }
 
-    /// Many adult sites are on another list as well.
-    fn is_adult(&self, name: &str) -> bool {
-        self.public.read().unwrap().iter().any(|(s, l)| s.topic == Topic::Adult && l.is_blocked(name))
+    /// Many such sites are on another list as well.
+    fn is_private(&self, name: &str) -> bool {
+        self.public.read().unwrap().iter().any(|(s, l)| s.topic.is_private() && l.is_blocked(name))
     }
 
-    /// The newest first, without those that are allowed by now. The list of adult sites can arrive after a site
-    /// was noted, so it is asked again here.
+    /// The newest first, without those that are allowed by now. A private list can arrive after a site was noted,
+    /// so it is asked again here.
     pub fn refused(&self) -> Vec<Refused> {
         let all: Vec<Refused> = self.refused.lock().unwrap().iter().cloned().collect();
-        all.into_iter().filter(|r| self.verdict(&r.site).is_some() && !self.is_adult(&r.site)).collect()
+        all.into_iter().filter(|r| self.verdict(&r.site).is_some() && !self.is_private(&r.site)).collect()
     }
 
     pub fn forget_refused(&self) {
@@ -715,6 +715,10 @@ mod tests {
         assert_eq!(sites()[0], "n199.ads.example", "a site on both lists stays private too");
         r.set_list(list_of(Topic::Adult), NameList::new(["n199.ads.example"], []));
         assert_eq!(sites()[0], "n198.ads.example", "also when the list came later");
+        r.set_list(list_of(Topic::Social), NameList::new(["social.example"], []));
+        r.set_list(list_of(Topic::Gambling), NameList::new(["bets.example", "bets.social.example"], []));
+        assert!(["www.social.example", "bets.example", "bets.social.example"].iter().all(|n| refused(&r, n)));
+        assert_eq!(sites()[0], "www.social.example", "gambling stays private like adult sites, and social media does not");
         r.forget_refused();
         assert!(sites().is_empty());
     }

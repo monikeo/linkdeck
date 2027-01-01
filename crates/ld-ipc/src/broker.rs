@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! The broker's fixed list of ten actions. There is no way to pass it a command line.
 
-use ld_core::blocklist::{Near, Range, near_ok, valid_name};
+use ld_core::blocklist::{Near, Range, is_public, near_ok, valid_name};
 use ld_core::ethernet::AddressSettings;
 use ld_core::{Code, LdError, Result};
 use serde::{Deserialize, Serialize};
@@ -38,8 +38,9 @@ pub enum Rule {
     /// The daily list of known bad networks, as one rule.
     BadNetworks(Vec<Range>),
     /// Stops these browsers from opening pages without encryption on the internet. The networks in `near` are
-    /// not part of it, although their addresses look like it.
-    Http { browsers: Vec<String>, near: Vec<Near> },
+    /// not part of it, although their addresses look like it. `sites` are the addresses of websites that the
+    /// person allows.
+    Http { browsers: Vec<String>, near: Vec<Near>, sites: Vec<IpAddr> },
 }
 
 /// The programs that the rule about pages without encryption may name. Any other program needs such pages
@@ -48,6 +49,9 @@ const BROWSERS: [&str; 17] = [
     "chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe", "vivaldi.exe", "iexplore.exe", "librewolf.exe", "waterfox.exe", "floorp.exe", "zen.exe", "arc.exe", "duckduckgo.exe",
     "chromium.exe", "thorium.exe", "palemoon.exe", "browser.exe",
 ];
+
+/// Enough for 30 websites that have several addresses each.
+pub const MAX_SITE_ADDRESSES: usize = 128;
 
 pub fn is_browser(path: &str) -> bool {
     path.rsplit('\\').next().is_some_and(|name| BROWSERS.iter().any(|b| b.eq_ignore_ascii_case(name)))
@@ -157,7 +161,10 @@ impl Request {
             Action::AddRule(Rule::Address(ip)) => address_ok(*ip),
             Action::AddRule(Rule::Range(r)) => (8..=32).contains(&r.prefix) && address_ok(IpAddr::V4(r.base)),
             Action::AddRule(Rule::BadNetworks(v)) => (1..=20_000).contains(&v.len()) && v.iter().all(|r| (8..=32).contains(&r.prefix) && address_ok(IpAddr::V4(r.base)) && !r.base.is_private()),
-            Action::AddRule(Rule::Http { browsers, near }) => (1..=40).contains(&browsers.len()) && browsers.iter().all(|p| program_path_ok(p) && is_browser(p)) && near.len() <= 16 && near.iter().all(near_ok),
+            Action::AddRule(Rule::Http { browsers, near, sites }) => {
+                let named = (1..=40).contains(&browsers.len()) && browsers.iter().all(|p| program_path_ok(p) && is_browser(p));
+                named && near.len() <= 16 && near.iter().all(near_ok) && sites.len() <= MAX_SITE_ADDRESSES && sites.iter().all(is_public)
+            }
             Action::RemoveRules(RemoveRules::These(ids)) => (1..=1000).contains(&ids.len()),
             Action::RemoveRules(RemoveRules::Pause { seconds }) => (1..=86_400).contains(seconds),
             Action::Adapter(AdapterChange::Address { adapter, settings }) => {
@@ -233,16 +240,19 @@ mod tests {
         assert!(refused(Action::VolumeOffline { letter: '\\' }));
         assert!(refused(Action::Adapter(AdapterChange::GuardNames { adapter: "{x}".into() })));
         assert!(refused(Action::AddRule(Rule::BadNetworks(vec!["192.168.0.0/16".parse().unwrap()]))), "a list may not cut off the home network");
-        let http = |p: &str| Action::AddRule(Rule::Http { browsers: vec![p.into()], near: vec![] });
+        let http = |p: &str| Action::AddRule(Rule::Http { browsers: vec![p.into()], near: vec![], sites: vec![] });
         let chrome = r"C:\Program Files\Google\Chrome\Application\Chrome.exe";
         assert!(Request::new(http(chrome)).check().is_ok());
-        let near = |a: &str, prefix| Action::AddRule(Rule::Http { browsers: vec![chrome.into()], near: vec![(a.parse().unwrap(), prefix)] });
+        let near = |a: &str, prefix| Action::AddRule(Rule::Http { browsers: vec![chrome.into()], near: vec![(a.parse().unwrap(), prefix)], sites: vec![] });
+        let sites = |a: &str, n: usize| Action::AddRule(Rule::Http { browsers: vec![chrome.into()], near: vec![], sites: vec![a.parse().unwrap(); n] });
+        assert!(!refused(sites("198.51.100.7", 1)) && !refused(sites("2001:db8::1", MAX_SITE_ADDRESSES)));
+        assert!(refused(sites("127.0.0.1", 1)) && refused(sites("0.0.0.0", 1)) && refused(sites("198.51.100.7", MAX_SITE_ADDRESSES + 1)));
         assert!(!refused(near("203.0.113.0", 24)) && !refused(near("2001:db8::", 64)));
         assert!(refused(near("0.0.0.0", 0)) && refused(near("203.0.0.0", 8)) && refused(near("2000::", 3)), "nobody can call the internet near");
         for bad in [r"C:\Windows\System32\svchost.exe", r"C:\Program Files\Antivirus\update.exe", r"C:\a\chrome.exe\update.exe", "chrome.exe"] {
             assert!(refused(http(bad)), "only a browser may lose pages without encryption: {bad}");
         }
-        assert!(refused(Action::AddRule(Rule::Http { browsers: vec![], near: vec![] })));
+        assert!(refused(Action::AddRule(Rule::Http { browsers: vec![], near: vec![], sites: vec![] })));
         assert!(Request { major: 99, action: Action::Guard { on: false } }.check().is_err());
     }
 

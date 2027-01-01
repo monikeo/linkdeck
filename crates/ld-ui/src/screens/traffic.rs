@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::desk::What;
-use ld_core::blocklist::{AdsLevel, ListSize, Refused, Topic, YouTube};
+use ld_core::blocklist::{AdsLevel, ListSize, Refused, Topic, YouTube, site_name};
 use ld_core::command::{BlockTarget, Connection, GuardStatus, Reply, Rule};
 use ld_core::rules::RuleId;
 use ld_core::text::{human_bytes, human_rates};
@@ -17,6 +17,8 @@ const THREATS: [(ListSize, &str, &str); 4] = [(ListSize::Off, "Off", "off"), (Li
 const ADS: [(AdsLevel, &str, &str); 4] = [(AdsLevel::Off, "Off", "off"), (AdsLevel::Light, "Light, about 100,000 names", "light"), (AdsLevel::Normal, "Normal, about 200,000 names", "normal"), (AdsLevel::Strong, "Strong, about 240,000 names", "strong")];
 const YOUTUBE: [(YouTube, &str, &str); 3] = [(YouTube::Open, "Everything", "open"), (YouTube::Moderate, "Moderate", "moderate"), (YouTube::Strict, "Strict", "strict")];
 
+/// The command that lets a website open without encryption.
+const HTTP_ADD: &str = "http";
 /// How many of the names that were refused lately are shown at first.
 const LATELY: usize = 5;
 
@@ -173,7 +175,14 @@ fn on_off(on: bool) -> &'static str {
 /// The lists that the person chose, and that must be loaded before they do anything.
 fn chosen(d: &Desk) -> Vec<Topic> {
     let s = &d.state.settings;
-    let all = [(Topic::Threats, s.threat_list != ListSize::Off), (Topic::Ads, s.ads_list != AdsLevel::Off), (Topic::Adult, s.adult_sites), (Topic::Around, s.ways_around)];
+    let all = [
+        (Topic::Threats, s.threat_list != ListSize::Off),
+        (Topic::Ads, s.ads_list != AdsLevel::Off),
+        (Topic::Adult, s.adult_sites),
+        (Topic::Gambling, s.gambling_sites),
+        (Topic::Social, s.social_sites),
+        (Topic::Around, s.ways_around),
+    ];
     all.into_iter().filter(|(_, on)| *on && s.websites).map(|(t, _)| t).collect()
 }
 
@@ -200,14 +209,14 @@ fn target(text: &str) -> Option<BlockTarget> {
         "" => return None,
         t if network(t) => BlockTarget::Address(t.into()),
         t if t.contains('\\') => BlockTarget::App(t.into()),
-        t => {
-            let site = t.split("://").last().unwrap_or(t).split(['/', ':', '?']).next().unwrap_or(t).trim_start_matches("www.");
-            if !site.contains('.') || site.contains(' ') {
-                return None;
-            }
-            BlockTarget::Site(site.to_lowercase())
-        }
+        t => BlockTarget::Site(website(t)?),
     })
+}
+
+/// The website in what was typed. The name without `www` also covers the one with it.
+fn website(text: &str) -> Option<String> {
+    let name = site_name(text)?;
+    Some(name.strip_prefix("www.").filter(|n| n.contains('.')).map_or(name.clone(), Into::into))
 }
 
 fn rules_view(d: &Desk, to: &To, rules: &[Rule], guard: &GuardStatus, recent: &[Refused]) -> View {
@@ -242,6 +251,7 @@ fn rules_view(d: &Desk, to: &To, rules: &[Rule], guard: &GuardStatus, recent: &[
         all.push(section("When a site does not open", trouble(d, to, recent)));
     }
     all.extend(allowed(d, to));
+    all.extend(open_http(d, to));
     if !rules.is_empty() || guard.websites {
         let pause = match guard.paused_until {
             Some(t) => row(d, "\u{E769}", "Blocking is paused", &format!("It resumes by itself, {}.", local_text_inside(t)), vec![act(d, to, Tone::Plain, "Resume", "Resume blocking", "pause", Command::BlockResume)]),
@@ -284,9 +294,9 @@ fn trouble(d: &Desk, to: &To, recent: &[Refused]) -> View {
     }
     if recent.len() > LATELY {
         let (label, spoken) = if all { ("Show fewer", "Show fewer blocked names") } else { ("Show all", "Show all names that were blocked lately") };
-        rows.push(row(d, INFO, &format!("{} names were blocked lately", recent.len()), "Kept in memory only, and never for a site on the adult list.", vec![v(button(to, Tone::Plain, label, spoken, Msg::Details("lately".into())).min_width(88.0))]));
+        rows.push(row(d, INFO, &format!("{} names were blocked lately", recent.len()), "Kept in memory only, and never for an adult or gambling site.", vec![v(button(to, Tone::Plain, label, spoken, Msg::Details("lately".into())).min_width(88.0))]));
     } else if recent.is_empty() {
-        rows.push(row(d, INFO, "Nothing was blocked lately", "Names that a list refuses appear here, except those on the adult list.", vec![]));
+        rows.push(row(d, INFO, "Nothing was blocked lately", "Names that a list refuses appear here, except adult and gambling sites.", vec![]));
     }
     card(rows)
 }
@@ -299,6 +309,27 @@ fn allowed(d: &Desk, to: &To) -> Option<View> {
         row(d, CHECK, site, "Never blocked, whatever a list says", vec![act(d, to, Tone::Plain, "Remove", &format!("No longer always allow {site}"), &format!("exception:{site}"), set("allow_sites", &others))])
     });
     (!sites.is_empty()).then(|| section("Always allowed", card(rows.collect())))
+}
+
+/// Websites that may open without encryption although such pages are blocked.
+fn open_http(d: &Desk, to: &To) -> Option<View> {
+    let s = &d.state.settings;
+    if !s.http_pages && s.http_sites.is_empty() {
+        return None;
+    }
+    let add = website(d.field("http")).map_or(Msg::Nothing, |site| Msg::Do(HTTP_ADD.into(), Command::HttpSite { site, allow: true }));
+    let ready = !matches!(add, Msg::Nothing);
+    let field = on_enter(to, add.clone(), v(input(d, to, "http", "Website that may open without encryption", "old-site.example")));
+    let go = if ready || d.busy(HTTP_ADD) { acting(d, to, Tone::Plain, "Allow", "Let this website open without encryption", HTTP_ADD, add) } else { v(button(to, Tone::Plain, "Allow", "Allow, needs a website first", Msg::Nothing).min_width(88.0).is_enabled(false)) };
+    let mut rows = vec![v(Grid::new().columns([GridLength::STAR, GridLength::Auto]).column_spacing(S).margin(L).children((field, Border::new().grid_column(1).content(go))))];
+    for site in &s.http_sites {
+        let about = if s.http_pages { "Opens without encryption, and so do other websites at the same address" } else { "Stays open when you block pages without encryption" };
+        rows.push(row(d, CHECK, site, about, vec![act(d, to, Tone::Plain, "Remove", &format!("No longer open {site} without encryption"), &format!("http:{site}"), Command::HttpSite { site: site.clone(), allow: false })]));
+    }
+    if s.http_pages && !s.tells_of_stops() {
+        rows.push(row(d, INFO, "Notices about stopped pages are off", "LinkDeck can tell which page was stopped while website blocking is on, and notices are on in the settings.", vec![]));
+    }
+    Some(section("Open without encryption (HTTP)", card(rows)))
 }
 
 /// What website blocking refuses. Each choice stands for itself, and choosing one turns blocking on.
@@ -330,6 +361,8 @@ fn websites(d: &Desk, to: &To) -> View {
         choice_aside(d, "Scam and malware sites", about(Topic::Threats, "A larger list catches more, and needs more memory."), threats),
         choice_aside(d, "Ads and trackers", about(Topic::Ads, "Normal suits most people. Strong breaks a site now and then. Ads inside YouTube stay."), ads),
         toggled(d, "Adult sites (18+)", about(Topic::Adult, "Refuses over 300,000 adult sites."), flip("Block adult sites", s.adult_sites, "adult_sites")),
+        toggled(d, "Gambling", about(Topic::Gambling, "Refuses over 100,000 betting and casino sites."), flip("Block gambling sites", s.gambling_sites, "gambling_sites")),
+        toggled(d, "Social media", about(Topic::Social, "Facebook, Instagram, TikTok, X, Reddit and others. YouTube and WhatsApp stay open."), flip("Block social media", s.social_sites, "social_sites")),
         toggled(d, "Safe search", "Google, Bing and DuckDuckGo leave out adult results. Search engines that cannot do that are refused.", flip("Safe search", s.safe_search, "safe_search")),
         choice_aside(d, "YouTube", "A limit hides videos that are not for everyone, and all comments.", youtube),
         toggled(d, "Ways around blocking", about(Topic::Around, "Refuses encrypted name servers, with which a browser would skip these lists."), flip("Block ways around blocking", s.ways_around, "ways_around")),
@@ -376,5 +409,6 @@ mod tests {
         for nothing in ["", "  ", "word", "two words.example"] {
             assert_eq!(target(nothing), None, "{nothing}");
         }
+        assert_eq!(website("www.example").as_deref(), Some("www.example"), "this one is a name of its own");
     }
 }

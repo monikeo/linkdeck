@@ -3,6 +3,7 @@
 
 use crate::services::own_rule;
 use crate::shared::Shared;
+use ld_core::blocklist::{covers, site_name};
 use ld_core::bluetooth::QualityChoice;
 use ld_core::command::{BlockTarget, Command};
 use ld_core::model::{Detail, Device, DeviceKind, Link, RadioState, State};
@@ -63,6 +64,10 @@ fn from_state(state: &State, command: &Command) -> Option<Command> {
             RadioState::Off if *on => Some(Command::RadioSet { kind: *kind, on: false }),
             _ => None,
         },
+        Command::HttpSite { site, allow } => {
+            let there = site_name(site).is_some_and(|n| covers(&state.settings.http_sites, &n));
+            (there != *allow).then(|| Command::HttpSite { site: site.clone(), allow: !allow })
+        }
         Command::BlockPause { .. } => Some(Command::BlockResume),
         Command::GuardSet { traffic, websites } => {
             let x = &state.settings;
@@ -103,6 +108,8 @@ mod tests {
         assert_eq!(back(Command::WifiConnect { name: "Office".into() }), Some(Command::WifiConnect { name: "Home".into() }));
         assert_eq!(back(Command::RadioSet { kind: RadioKind::Bluetooth, on: false }), Some(Command::RadioSet { kind: RadioKind::Bluetooth, on: true }));
         assert_eq!(back(Command::LowLatency { on: true, seconds: Some(60) }), Some(Command::LowLatency { on: false, seconds: None }));
+        let http = |allow| Command::HttpSite { site: "old.example".into(), allow };
+        assert_eq!((back(http(true)), back(http(false))), (Some(http(false)), None));
     }
 
     #[test]

@@ -3,7 +3,7 @@
 
 use crate::engine::{Msg, Topic};
 use crate::shared::Shared;
-use crate::{bluetooth, details, network, other, repair, services, undo, wifi};
+use crate::{bluetooth, details, network, other, repair, services, undo, update, wifi};
 use ld_core::command::{BlockTarget, Command, Reply};
 use ld_core::ethernet::WhenCabled;
 use ld_core::model::{Event, State, Subject};
@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// Changes that belong in the action list, with what they were about.
-fn on_record(c: &Command) -> Option<(&'static str, Option<String>)> {
+fn on_record(c: &Command, state: &State) -> Option<(&'static str, Option<String>)> {
     use Command as C;
     let on = |on: bool, yes, no| if on { yes } else { no };
     Some(match c {
@@ -48,11 +48,13 @@ fn on_record(c: &Command) -> Option<(&'static str, Option<String>)> {
         C::Fix { dry_run: false, .. } | C::FixFault { .. } => ("Repair", None),
         C::Block { target, .. } => ("Block", Some(target_text(target))),
         C::Unblock { target, .. } | C::BlockEnd { target, .. } => ("Allow", Some(target_text(target))),
+        C::HttpSite { site, allow } => (on(*allow, "Allow without encryption", "No longer allow without encryption"), Some(site.clone())),
         C::BlockPause { .. } => ("Pause blocking", None),
         C::BlockResume => ("Resume blocking", None),
         C::BlockClear => ("Remove every rule", None),
         C::GuardSet { .. } => ("Switch the guard", None),
         C::DeleteHistory => ("Delete history", None),
+        C::UpdateGet => ("Update LinkDeck", state.update.as_ref().map(|n| n.version.clone())),
         _ => return None,
     })
 }
@@ -77,7 +79,7 @@ fn touches(c: &Command) -> &'static [Subject] {
 
 /// Runs a command and writes it down. `undoes` is the entry of the action list that it takes back.
 pub fn run(s: &Arc<Shared>, state: &State, command: Command, undoes: Option<i64>) -> Result<Reply> {
-    let record = on_record(&command);
+    let record = on_record(&command, state);
     let touched = touches(&command);
     let back = record.as_ref().filter(|_| undoes.is_none()).and_then(|_| undo::way_back(s, state, &command));
     let result = act(s, state, command);
@@ -175,6 +177,9 @@ fn act(s: &Arc<Shared>, state: &State, command: Command) -> Result<Reply> {
         C::Unblock { target, seconds } => services::unblock(s, target, seconds),
         C::BlockEnd { target, only_due } => services::end_block(s, target, only_due),
         C::BlockList => services::list(s),
+        C::HttpSite { site, allow } => services::http_site(s, &site, allow),
+        C::UpdateCheck => update::check(s),
+        C::UpdateGet => update::get(s, state),
         C::BlockPause { seconds } => services::pause(s, seconds),
         C::BlockResume => services::resume(s),
         C::BlockClear => services::clear(s),
@@ -244,7 +249,7 @@ fn cabled(s: &Arc<Shared>, choice: WhenCabled) -> Result<Reply> {
 }
 
 /// The settings that choose what website blocking refuses or changes.
-const LISTS: [&str; 6] = ["threat_list", "ads_list", "adult_sites", "safe_search", "youtube", "ways_around"];
+const LISTS: [&str; 8] = ["threat_list", "ads_list", "adult_sites", "gambling_sites", "social_sites", "safe_search", "youtube", "ways_around"];
 
 /// Changes one setting, and carries out what it means.
 fn set(s: &Arc<Shared>, key: &str, value: &str) -> Result<Reply> {
@@ -278,6 +283,12 @@ fn set(s: &Arc<Shared>, key: &str, value: &str) -> Result<Reply> {
     s.change_settings(|x| x.set(key, value))?;
     if LISTS.contains(&key) || matches!(key, "allow_sites" | "name_server") {
         services::configure(s)?;
+    }
+    if key == "http_sites" {
+        services::http_sites_changed(s, old.http_sites)?;
+    } else if old.hears_of_stops() != s.settings().hears_of_stops() {
+        services::configure(s)?;
+        services::follow_stops(s);
     }
     Ok(Reply::Done(format!("Saved.{more}")))
 }

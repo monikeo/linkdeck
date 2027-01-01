@@ -140,6 +140,9 @@ pub fn install(folder: &Path) -> Result<()> {
     }
 
     let guard = make(GUARD, "LinkDeck Guard", "Counts traffic per program and refuses names on your block lists. Off until you turn it on.", "ld-guard.exe", Some(r"NT AUTHORITY\LocalService"))?;
+    // An identity of its own, so a right can go to the guard alone and not to every service of this account.
+    let own = SERVICE_SID_INFO { dwServiceSidType: SERVICE_SID_TYPE_UNRESTRICTED };
+    unsafe { ChangeServiceConfig2W(guard.0, SERVICE_CONFIG_SERVICE_SID_INFO, Some((&raw const own).cast())) }.ctx("give the guard its own identity")?;
     // Two quick restarts, then a command that asks the broker to put the old name servers back.
     // Windows runs that command under the guard's own limited account, so it cannot do it itself.
     let mut command = wide(&format!("\"{}\" ask-restore", folder.join("ld-broker.exe").display()));
@@ -173,7 +176,8 @@ pub fn uninstall(name: &str) -> Result<()> {
     unsafe { DeleteService(s.0) }.ctx("remove the service")
 }
 
-fn protected_folder(folder: &Path) -> Result<()> {
+/// Fails for a folder that programs of the person could change.
+pub fn protected_folder(folder: &Path) -> Result<()> {
     let refuse = || {
         LdError::new(Code::Blocked, "The services can only be installed from a folder under Program Files, because other programs could change files elsewhere. Run scripts\\install.ps1, which copies them there.")
     };

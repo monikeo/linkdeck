@@ -15,6 +15,7 @@ windows-core = { workspace = true }
 [dependencies.windows]
 workspace = true
 features = [
+  "Data_Xml_Dom",
   "Devices_Bluetooth",
   "Devices_Bluetooth_GenericAttributeProfile",
   "Devices_Enumeration",
@@ -26,6 +27,7 @@ features = [
   "Networking_NetworkOperators",
   "Security_Authorization_AppCapabilityAccess",
   "Storage_Streams",
+  "UI_Notifications",
   "UI_ViewManagement",
   "Win32_Devices_Bluetooth",
   "Win32_Devices_DeviceAndDriverInstallation",
@@ -70,6 +72,7 @@ features = [
   "Win32_System_Restore",
   "Win32_System_Rpc",
   "Win32_System_Services",
+  "Win32_System_SystemInformation",
   "Win32_System_SystemServices",
   "Win32_System_Threading",
   "Win32_System_Time",

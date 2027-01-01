@@ -144,7 +144,11 @@ impl Pipe {
         let mut pid = 0;
         unsafe { if self.server { GetNamedPipeClientProcessId(self.handle.0, &mut pid) } else { GetNamedPipeServerProcessId(self.handle.0, &mut pid) } }
             .ctx("see which program is calling")?;
-        Ok(Peer { pid, session: session_id(pid).unwrap_or(u32::MAX), path: crate::process::path_of(pid) })
+        // The pipe itself knows the session. Asking for the one of the process needs rights that the guard lacks.
+        let mut session = 0;
+        unsafe { if self.server { GetNamedPipeClientSessionId(self.handle.0, &mut session) } else { GetNamedPipeServerSessionId(self.handle.0, &mut session) } }
+            .ctx("see who is calling")?;
+        Ok(Peer { pid, session, path: crate::process::path_of(pid) })
     }
 
     /// True when Windows itself, or LocalService, owns the pipe. A user's program cannot forge that.
@@ -313,14 +317,16 @@ mod tests {
                 let mut b = [0; 4];
                 p.read_exact(&mut b).unwrap();
                 assert_eq!(&b, b"pong");
-                assert_eq!(p.peer().unwrap().pid, std::process::id());
+                let (own, peer) = (std::process::id(), p.peer().unwrap());
+        assert_eq!((peer.pid, Some(peer.session)), (own, session_id(own)));
             }
         });
         let mut s = l.accept(Some(Duration::from_secs(2))).unwrap().unwrap();
         let mut b = [0; 4];
         s.read_exact(&mut b).unwrap();
         assert_eq!(&b, b"ping");
-        assert_eq!(s.peer().unwrap().pid, std::process::id());
+        let (own, peer) = (std::process::id(), s.peer().unwrap());
+        assert_eq!((peer.pid, Some(peer.session)), (own, session_id(own)));
         s.write_all(b"pong").unwrap();
         client.join().unwrap();
         assert_eq!(s.read(&mut b).unwrap(), 0, "a departed client is a clean end");

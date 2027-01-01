@@ -58,6 +58,17 @@ fn come_back(crashes: usize) {
 }
 
 const AFTER_CRASH: &str = "--after-crash";
+const AFTER_UPDATE: &str = "--after-update";
+
+/// Ends this window after an update. Whoever had it open gets the new one, on the same page.
+pub fn start_new(page: Option<Page>) -> ! {
+    if let Some(p) = page
+        && let Ok(me) = std::env::current_exe()
+    {
+        let _ = std::process::Command::new(me).args([AFTER_UPDATE, &format!("--page={}", p.name())]).spawn();
+    }
+    std::process::exit(0)
+}
 
 fn main() {
     ld_win::crash::watch("window", Some(ld_core::crash::folder()), come_back);
@@ -69,10 +80,11 @@ fn main() {
         std::process::exit(ld_win::taskbar::start_entry(std::path::Path::new(folder)).map_or_else(|e| e.code.exit_code(), |()| 0));
     }
     let after_crash = args.iter().any(|a| a == AFTER_CRASH);
-    if after_crash {
+    let after_update = args.iter().any(|a| a == AFTER_UPDATE);
+    if after_crash || after_update {
         // The old one is still there while Windows writes its own report.
         gone_soon(300);
-        desk::CAME_BACK.store(true, Ordering::Relaxed);
+        if after_update { &desk::UPDATED } else { &desk::CAME_BACK }.store(true, Ordering::Relaxed);
     }
     let page = value("--page=").and_then(Page::from_name).or(after_crash.then_some(Page::Devices));
     let Ok(show) = Signal::create("LinkDeck.show") else { return };

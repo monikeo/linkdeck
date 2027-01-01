@@ -12,7 +12,7 @@ use windows::core::{HSTRING, Interface, h};
 
 use crate::util::Ctx;
 
-const APP: &str = "LinkDeck.LinkDeck";
+pub(crate) const APP: &str = "LinkDeck.LinkDeck";
 
 /// Every LinkDeck program calls this first, so Windows treats them as one app on the taskbar and in its
 /// notification settings.

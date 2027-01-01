@@ -18,6 +18,8 @@ pub struct Config {
     pub threats: ListSize,
     pub ads: AdsLevel,
     pub adult: bool,
+    pub gambling: bool,
+    pub social: bool,
     pub safe_search: bool,
     pub youtube: YouTube,
     /// Refuse encrypted name servers, with which a browser would go around the lists.
@@ -28,6 +30,15 @@ pub struct Config {
     pub allow: Vec<String>,
     /// Empty for the network's own name server, or the address of an encrypted one.
     pub name_server: String,
+    /// LinkDeck's numbers for the filters about pages without encryption. What they stop is told to the agent.
+    pub http_filters: Vec<u64>,
+}
+
+/// A page without encryption that Windows has just stopped in a browser.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stopped {
+    pub site: String,
+    pub ip: IpAddr,
 }
 
 impl Config {
@@ -39,6 +50,10 @@ impl Config {
         }
         if let Some(n) = self.block.iter().chain(&self.allow).find(|n| !valid_name(n)) {
             return bad(format!("“{n}” is not a website name. Use a name such as example.com."));
+        }
+        // The settings file holds no larger number.
+        if self.http_filters.len() > 8 || self.http_filters.iter().any(|f| i64::try_from(*f).is_err()) {
+            return bad("These are not the filters of one rule.".into());
         }
         if self.name_server.is_empty() || secure_host(&self.name_server).is_some() {
             Ok(())
@@ -78,6 +93,8 @@ pub enum Request {
     Recent,
     /// The site names behind these addresses, from lookups the guard answered since it started.
     Sites(Vec<IpAddr>),
+    /// Waits until Windows stops a page without encryption, or until the time is up.
+    Stopped { seconds: u32 },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -94,6 +111,7 @@ pub enum Answer {
     Blocked(Option<String>),
     Recent(Vec<Refused>),
     Sites(Vec<(IpAddr, String)>),
+    Stopped(Vec<Stopped>),
     Updated { names: u64, networks: u64, note: Option<String> },
 }
 
@@ -144,6 +162,7 @@ mod tests {
         assert!(with(|_| {}));
         assert!(with(|c| c.block = vec!["bad.example".into()]));
         assert!(!with(|c| c.allow = vec!["a b".into()]));
+        assert!(with(|c| c.http_filters = vec![70_001, 70_002]) && !with(|c| c.http_filters = vec![u64::MAX]));
         assert!(with(|c| c.name_server = "https://dns.quad9.net/dns-query".into()));
         for url in ["http://dns.quad9.net/dns-query", "https://dns.quad9.net", "https://1.1.1.1/dns-query", "https://a.example/x?y=1", "https://a.example@b.example/x", "https://a.example:8443/x"] {
             assert_eq!(secure_host(url), None, "{url}");

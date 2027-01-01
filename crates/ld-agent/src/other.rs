@@ -310,6 +310,7 @@ pub fn rest_hotspot_on_low_battery(s: &Shared) {
             about: "hotspot battery".into(),
             title: "The hotspot may turn itself off".into(),
             text: format!("The battery is below {}%, so “always on” rests until you plug in the charger.", x.hotspot_min_battery),
+            offer: None,
         });
     }
     s.post(Msg::Changed(Topic::Hotspot));

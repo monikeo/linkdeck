@@ -9,6 +9,8 @@ The releases are not signed yet. The plan is free code signing by [SignPath.io](
 - Everyone with write access uses two-factor sign-in.
 - Only programs built from this repository are signed. The Windows App Runtime is Microsoft's and is never part of a package.
 
+Updates have a signature of their own, which does not depend on any of this. LinkDeck installs a new version by itself only if the list of checksums in the release is signed with the maintainer's key. `scripts\sign-release.ps1` checks that GitHub built the files from the maintainer's own tag, and then signs that list.
+
 | Role | Who |
 |---|---|
 | Committers and reviewers | [monikeo](https://github.com/monikeo) |
@@ -19,10 +21,12 @@ The releases are not signed yet. The plan is free code signing by [SignPath.io](
 LinkDeck has no account, no telemetry and no server. By itself it contacts only:
 
 - the publishers of the block lists you switch on, once a day,
+- GitHub, once a day, if you switch on "Look for updates every day",
+- the name servers of your network, to learn the addresses of websites that you let open without encryption,
 - your router, to measure the delay,
 - the name servers you chose, while website blocking is on.
 
-The network tools contact only what you type. History and settings stay on your PC, in `%LOCALAPPDATA%\LinkDeck`, and "Delete my history" clears them. Website names stay in memory and are never written to disk. Location access is needed because Windows asks for it before it lists Wi-Fi networks. LinkDeck never reads your position.
+The network tools contact only what you type. History and settings stay on your PC, in `%LOCALAPPDATA%\LinkDeck`, and "Delete my history" clears them. LinkDeck keeps the names of websites you visit in memory and never writes them to disk. A notice about a stopped page names the website, and Windows keeps that notice in its own list for up to an hour. Websites that you block or allow yourself are part of your settings and of the action list. Location access is needed because Windows asks for it before it lists Wi-Fi networks. LinkDeck never reads your position.
 
 ## Name
 

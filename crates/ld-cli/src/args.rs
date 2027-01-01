@@ -62,10 +62,13 @@ ld net ping HOST [--count 4] | route HOST | lookup NAME | port HOST PORT | wake 
 ld block app PATH | address IP | site NAME [--for 1h]
 ld block list | pause 10m | resume | clear | update
 ld allow app PATH | address IP | site NAME [--for 10m]
+ld allow http SITE                        opens without encryption although such pages are blocked
+ld block http SITE                        takes that back
 ld guard status | on [--traffic] [--websites] | off
 ld journal drivers | actions | delete
 ld undo NUMBER                            takes back one entry of the action list
 ld report [--out FILE]                    a bug report with names removed
+ld update [install]                       look for a new version, and install it
 ld settings [set KEY VALUE]
 ld location                               ask Windows for the network list
 ld show | cast | quit | version
@@ -233,9 +236,13 @@ fn read(first: &str, w: &mut Words) -> Result<What, String> {
         "net" => net(w)?,
         "block" => block(w)?,
         "allow" => {
-            let kind = w.next("app, address or site")?;
-            let target = target(&kind, w)?.ok_or_else(|| unknown("allow", &kind))?;
-            What::Ask(C::Unblock { target, seconds: w.time()? })
+            let kind = w.next("app, address, site or http")?;
+            if kind == "http" {
+                What::Ask(C::HttpSite { site: w.next("A website name")?, allow: true })
+            } else {
+                let target = target(&kind, w)?.ok_or_else(|| unknown("allow", &kind))?;
+                What::Ask(C::Unblock { target, seconds: w.time()? })
+            }
         }
         "guard" => match w.next("status, on or off")?.as_str() {
             "status" => What::Ask(C::BlockList),
@@ -255,6 +262,11 @@ fn read(first: &str, w: &mut Words) -> Result<What, String> {
         },
         "undo" => What::Ask(C::Undo { id: w.next("The number of an action")?.parse().map_err(|_| "Use the number that “ld journal actions” shows.")? }),
         "report" => What::Report { out: w.value("out") },
+        "update" => match w.words.pop_front().as_deref() {
+            None | Some("check") => What::Ask(C::UpdateCheck),
+            Some("install") => What::Ask(C::UpdateGet),
+            Some(x) => return Err(unknown("update", x)),
+        },
         "settings" => match w.words.pop_front().as_deref() {
             None | Some("list") => What::Ask(C::SettingsGet),
             Some("set") => What::Ask(C::SettingsSet { key: w.next("The name of a setting")?, value: w.next("The new value")? }),
@@ -411,6 +423,7 @@ fn block(w: &mut Words) -> Result<What, String> {
         "resume" => C::BlockResume,
         "clear" => C::BlockClear,
         "update" => C::BlockUpdateLists,
+        "http" => C::HttpSite { site: w.next("A website name")?, allow: false },
         "pause" => {
             let t = w.words.pop_front().unwrap_or("10m".into());
             C::BlockPause { seconds: parse_duration(&t).ok_or(format!("“{t}” is not a time. Use 10m or 2h."))? }
@@ -452,6 +465,8 @@ mod tests {
         assert_eq!(ask(&["block", "site", "bad.example"]), Command::Block { target: BlockTarget::Site("bad.example".into()), seconds: None });
         assert_eq!(ask(&["block", "pause", "10m"]), Command::BlockPause { seconds: 600 });
         assert_eq!(ask(&["block", "clear"]), Command::BlockClear);
+        assert_eq!(ask(&["allow", "http", "old.example"]), Command::HttpSite { site: "old.example".into(), allow: true });
+        assert_eq!(ask(&["block", "http", "old.example"]), Command::HttpSite { site: "old.example".into(), allow: false });
         assert_eq!(ask(&["journal", "drivers"]), Command::JournalDrivers);
         assert_eq!(ask(&["undo", "12"]), Command::Undo { id: 12 });
         assert!(call(&["undo", "x"]).is_err());
@@ -495,6 +510,8 @@ mod tests {
         assert_eq!(call(&["guard", "on"]), Ok(What::GuardOn { traffic: true, websites: false }));
         assert_eq!(call(&["guard", "on", "--websites"]), Ok(What::GuardOn { traffic: false, websites: true }));
         assert_eq!(ask(&["guard", "off"]), Command::GuardSet { traffic: false, websites: false });
+        assert_eq!((ask(&["update"]), ask(&["update", "install"])), (Command::UpdateCheck, Command::UpdateGet));
+        assert!(call(&["update", "everything"]).is_err());
         assert_eq!(call(&[]), Ok(What::Help));
     }
 }

@@ -43,6 +43,8 @@ pub enum Topic {
     Threats,
     Ads,
     Adult,
+    Gambling,
+    Social,
     /// Search engines that cannot leave adult results out.
     Search,
     /// Encrypted name servers, with which a program goes around every list.
@@ -55,10 +57,30 @@ impl Topic {
             Self::Threats => "scam and malware sites",
             Self::Ads => "ads and trackers",
             Self::Adult => "adult sites",
+            Self::Gambling => "gambling sites",
+            Self::Social => "social media",
             Self::Search => "search engines without safe search",
             Self::Around => "ways around blocking",
         }
     }
+
+    /// What somebody tried to open there is nobody's business, so it is never written down or shown.
+    pub fn is_private(self) -> bool {
+        matches!(self, Self::Adult | Self::Gambling)
+    }
+}
+
+/// Names that browsers contact by themselves without encryption: to see whether the network works, whether a
+/// certificate is still good, what time it is, and for their own updates. Kaspersky's programs add a script of
+/// theirs to each page. Nobody opened such a page, so nobody has to hear that it was stopped.
+pub fn asked_by_itself(name: &str) -> bool {
+    const PARENTS: [&str; 26] = [
+        "detectportal.firefox.com", "gstatic.com", "gvt1.com", "clients2.google.com", "edge-http.microsoft.com", "msftconnecttest.com", "msftncsi.com", "delivery.mp.microsoft.com", "windowsupdate.com",
+        "redirector.brave.com", "go-updater.brave.com", "msocsp.com", "oneocsp.microsoft.com", "lencr.org", "pki.goog", "digicert.com", "globalsign.com", "sectigo.com", "usertrust.com", "comodoca.com",
+        "amazontrust.com", "entrust.net", "identrust.com", "ss2.us", "edge.microsoft.com", "kaspersky-labs.com",
+    ];
+    let name = normalize(name);
+    ["ocsp", "crl"].iter().any(|p| name.starts_with(p)) || domains(&name).any(|d| PARENTS.contains(&d))
 }
 
 /// A name that a public list refused a moment ago.
@@ -193,13 +215,9 @@ pub fn near_ok(n: &Near) -> bool {
 /// The networks around these addresses whose devices look like the internet, because their addresses are
 /// public. A usual home network has none.
 pub fn near_networks(addresses: impl IntoIterator<Item = (IpAddr, u8)>) -> Vec<Near> {
-    let public = |ip| match ip {
-        IpAddr::V4(a) => PUBLIC.iter().any(|(from, to)| (*from..=*to).contains(&a)),
-        IpAddr::V6(a) => PUBLIC6.iter().any(|(from, to)| (*from..=*to).contains(&a)),
-    };
     let mut all: Vec<Near> = addresses
         .into_iter()
-        .filter(|n| near_ok(n) && public(n.0))
+        .filter(|n| near_ok(n) && is_public(&n.0))
         .map(|n| {
             let first = span(&n).0;
             (if n.0.is_ipv4() { Ipv4Addr::from_bits(first as u32).into() } else { Ipv6Addr::from_bits(first).into() }, n.1)
@@ -209,6 +227,14 @@ pub fn near_networks(addresses: impl IntoIterator<Item = (IpAddr, u8)>) -> Vec<N
     all.dedup();
     all.truncate(16);
     all
+}
+
+/// Whether this address belongs to the internet, and not to a home network or to this PC.
+pub fn is_public(ip: &IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(a) => PUBLIC.iter().any(|(from, to)| (from..=to).contains(&a)),
+        IpAddr::V6(a) => PUBLIC6.iter().any(|(from, to)| (from..=to).contains(&a)),
+    }
 }
 
 fn span(n: &Near) -> Span {
@@ -236,9 +262,17 @@ fn without(all: Vec<Span>, holes: &[Span]) -> Vec<Span> {
     })
 }
 
-/// Every public IPv4 and IPv6 address except the ones near this PC, as ranges from the first to the last one.
-pub fn internet(near: &[Near]) -> (Ranges<Ipv4Addr>, Ranges<Ipv6Addr>) {
-    let holes = |v4: bool| near.iter().filter(|n| n.0.is_ipv4() == v4 && near_ok(n)).map(span).collect::<Vec<_>>();
+/// Every public IPv4 and IPv6 address except the ones near this PC and the ones of some websites, as ranges from
+/// the first to the last one.
+pub fn internet(near: &[Near], sites: &[IpAddr]) -> (Ranges<Ipv4Addr>, Ranges<Ipv6Addr>) {
+    let single = |ip: &IpAddr| match ip {
+        IpAddr::V4(a) => (a.to_bits().into(), a.to_bits().into()),
+        IpAddr::V6(a) => (a.to_bits(), a.to_bits()),
+    };
+    let holes = |v4: bool| {
+        let networks = near.iter().filter(|n| n.0.is_ipv4() == v4 && near_ok(n)).map(span);
+        networks.chain(sites.iter().filter(|a| a.is_ipv4() == v4).map(single)).collect::<Vec<_>>()
+    };
     let four = without(PUBLIC.iter().map(|(a, b)| (a.to_bits().into(), b.to_bits().into())).collect(), &holes(true));
     let six = without(PUBLIC6.iter().map(|(a, b)| (a.to_bits(), b.to_bits())).collect(), &holes(false));
     (
@@ -252,6 +286,18 @@ pub fn normalize(name: &str) -> String {
 }
 
 /// A name that can be looked up: labels of 1 to 63 letters, digits, `-` or `_`, with at least one dot.
+/// The website name in what somebody typed or pasted, such as `https://example.com/page`.
+pub fn site_name(text: &str) -> Option<String> {
+    let t = text.trim();
+    let name = normalize(t.split_once("://").map_or(t, |x| x.1).split(['/', ':', '?', '#']).next().unwrap_or_default());
+    valid_name(&name).then_some(name)
+}
+
+/// Whether one of these websites is `name`, or stands above it as example.com does for www.example.com.
+pub fn covers(sites: &[String], name: &str) -> bool {
+    sites.iter().any(|s| name.strip_suffix(s.as_str()).is_some_and(|rest| rest.is_empty() || rest.ends_with('.')))
+}
+
 pub fn valid_name(name: &str) -> bool {
     let n = name.trim_end_matches('.');
     n.len() <= 253
@@ -404,7 +450,7 @@ mod tests {
         let near = near_networks([n("192.168.1.20", 24), n("203.0.113.76", 24), n("203.0.113.77", 24), n("fe80::1", 64), n("2001:db8:1:2::77", 64), n("2001:db8:1:2::77", 128), n("198.51.100.7", 8)]);
         assert_eq!(near, [n("203.0.113.0", 24), n("2001:db8:1:2::", 64)], "only public ones, each once, and none that claims to be huge");
 
-        let (four, six) = internet(&near);
+        let (four, six) = internet(&near, &[]);
         let public = |a: &str| match a.parse().unwrap() {
             IpAddr::V4(a) => four.iter().any(|(from, to)| (*from..=*to).contains(&a)),
             IpAddr::V6(a) => six.iter().any(|(from, to)| (*from..=*to).contains(&a)),
@@ -420,15 +466,53 @@ mod tests {
     #[test]
     fn a_network_at_the_edge_leaves_whole_ranges() {
         let near = |a: &str, p| vec![(a.parse::<IpAddr>().unwrap(), p)];
-        assert_eq!(internet(&[]).0, PUBLIC);
-        assert_eq!(internet(&[]).1, PUBLIC6);
-        let first = internet(&near("1.0.0.0", 24)).0;
+        assert_eq!(internet(&[], &[]).0, PUBLIC);
+        assert_eq!(internet(&[], &[]).1, PUBLIC6);
+        let first = internet(&near("1.0.0.0", 24), &[]).0;
         assert_eq!((first.len(), first[0].0), (PUBLIC.len(), Ipv4Addr::new(1, 0, 1, 0)));
-        let last = internet(&near("223.255.240.0", 20)).0;
+        let last = internet(&near("223.255.240.0", 20), &[]).0;
         assert_eq!((last.len(), last[6].1), (PUBLIC.len(), Ipv4Addr::new(223, 255, 239, 255)));
-        assert_eq!(internet(&near("10.0.0.0", 24)).0, PUBLIC, "a network that is no part of the internet changes nothing");
-        assert_eq!(internet(&near("203.0.113.0", 4)).0, PUBLIC, "neither does one that is too large");
+        assert_eq!(internet(&near("10.0.0.0", 24), &[]).0, PUBLIC, "a network that is no part of the internet changes nothing");
+        assert_eq!(internet(&near("203.0.113.0", 4), &[]).0, PUBLIC, "neither does one that is too large");
         assert_eq!(without(vec![(5, 9)], &[(0, 20)]), [], "nothing is left");
+    }
+
+    #[test]
+    fn a_website_that_may_open_is_one_address_and_no_more() {
+        let ip = |a: &str| a.parse::<IpAddr>().unwrap();
+        let (four, six) = internet(&[(ip("203.0.113.0"), 24)], &[ip("198.51.100.7"), ip("198.51.100.8"), ip("203.0.113.9"), ip("2001:db8::5"), ip("127.0.0.1")]);
+        let open = |a: &str| !match ip(a) {
+            IpAddr::V4(a) => four.iter().any(|(from, to)| (*from..=*to).contains(&a)),
+            IpAddr::V6(a) => six.iter().any(|(from, to)| (*from..=*to).contains(&a)),
+        };
+        assert!(["198.51.100.7", "198.51.100.8", "203.0.113.9", "203.0.113.200", "2001:db8::5"].into_iter().all(open));
+        assert!(!["198.51.100.6", "198.51.100.9", "203.0.114.1", "2001:db8::4", "2001:db8::6"].into_iter().any(open));
+        assert!(four.windows(2).all(|w| w[0].1 < w[1].0), "still in order");
+        assert!(is_public(&ip("198.51.100.7")) && is_public(&ip("2001:db8::5")));
+        assert!(!is_public(&ip("192.168.1.1")) && !is_public(&ip("::1")) && !is_public(&ip("0.0.0.0")));
+    }
+
+    #[test]
+    fn a_website_is_found_in_what_was_pasted() {
+        for t in ["Old.Example", "http://old.example/page?x=1", "old.example.", " old.example:80 ", "old.example?x"] {
+            assert_eq!(site_name(t).as_deref(), Some("old.example"), "{t}");
+        }
+        for t in ["", "http://", "two words.example", "-"] {
+            assert_eq!(site_name(t), None, "{t}");
+        }
+        let sites = ["old.example".to_string()];
+        assert!(covers(&sites, "old.example") && covers(&sites, "www.old.example"));
+        assert!(!covers(&sites, "bold.example") && !covers(&sites, "example") && !covers(&[], "old.example"));
+    }
+
+    #[test]
+    fn what_browsers_do_by_themselves_is_no_page() {
+        for name in ["detectportal.firefox.com", "www.gstatic.com", "r10.o.lencr.org", "OCSP.digicert.com.", "ocsp2.globalsign.com", "crl3.example", "edgedl.me.gvt1.com", "www.msftconnecttest.com", "edge.microsoft.com", "gc.kis.v2.scr.kaspersky-labs.com"] {
+            assert!(asked_by_itself(name), "{name}");
+        }
+        for name in ["example.com", "gstatic.com.example", "notdigicert.com", "www.google.com", "firefox.com", ""] {
+            assert!(!asked_by_itself(name), "{name}");
+        }
     }
 
     #[test]

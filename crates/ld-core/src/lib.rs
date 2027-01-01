@@ -16,6 +16,7 @@ pub mod rules;
 pub mod settings;
 pub mod text;
 pub mod traffic;
+pub mod update;
 pub mod wifi;
 
 pub use command::{Command, Reply};

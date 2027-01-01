@@ -53,6 +53,15 @@ One test needs an administrator and is skipped otherwise: `cargo test -p ld-win 
 
 Without the two services, LinkDeck says so whenever an action needs them. Installing the services needs an administrator: see [scripts/install.ps1](../scripts/install.ps1).
 
+## Make a release
+
+1. Once: `scripts\sign-release.ps1 -NewKey` makes the key for updates on your PC and prints its public half. Put that into `KEY` in [update.rs](../crates/ld-core/src/update.rs).
+2. Raise the version in `Cargo.toml`, and make and push a tag such as `v0.2.0` from your own clone. GitHub builds the files and makes a draft.
+3. In the same clone, `scripts\sign-release.ps1 v0.2.0` checks that the draft was built from your tag, and signs its list of checksums.
+4. Publish the draft. Without step 3, LinkDeck tells people about the version and opens its page, but does not install it.
+
+To try updates with a key of your own, build with the public half in `LINKDECK_UPDATE_KEY`.
+
 ## Tools
 
 | Script | What it does |

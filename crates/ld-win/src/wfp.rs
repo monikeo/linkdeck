@@ -3,17 +3,22 @@
 
 use ld_core::blocklist::{Near, Range, internet};
 use ld_core::{Code, LdError, Result};
-use std::net::IpAddr;
-use windows::Win32::Foundation::HANDLE;
+use std::ffi::c_void;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use windows::Win32::Foundation::{HANDLE, HLOCAL, LocalFree};
 use windows::Win32::NetworkManagement::WindowsFilteringPlatform::*;
+use windows::Win32::Security::Authorization::*;
+use windows::Win32::Security::{ACL, DACL_SECURITY_INFORMATION, NO_INHERITANCE, PSECURITY_DESCRIPTOR};
 use windows::Win32::System::Rpc::RPC_C_AUTHN_WINNT;
 use windows::core::{GUID, HSTRING, PCWSTR, PWSTR};
 
-use crate::util::{items, wide, win32};
+use crate::util::{Ctx, items, wide, win32};
 
 /// LinkDeck's own provider and sublayer. “Remove every rule” finds the rules by these.
 const PROVIDER: GUID = GUID::from_u128(0x5d1c7b0e_6a53_4c1e_9f0a_2b7d3c84e611);
 const SUBLAYER: GUID = GUID::from_u128(0x5d1c7b0e_6a53_4c1e_9f0a_2b7d3c84e612);
+/// The start of every key that LinkDeck gives to a filter. The rest is the filter's number.
+const KEYS: (u32, u16, u16) = (0x5d1c_7b0e, 0x6a53, 0x4c1f);
 const ALREADY_EXISTS: u32 = 0x8032_0009;
 const NOT_FOUND: [u32; 4] = [0x8032_0003, 0x8032_0005, 0x8032_0007, 0x8032_0008];
 
@@ -27,6 +32,22 @@ impl Drop for Engine {
         // SAFETY: opened below and closed once.
         unsafe { FwpmEngineClose0(self.0) };
     }
+}
+
+/// Windows also numbers each filter itself, but does not promise the same number after a restart. LinkDeck
+/// remembers its own, and that one is part of the key, which stays.
+fn key_of(number: u64) -> GUID {
+    GUID { data1: KEYS.0, data2: KEYS.1, data3: KEYS.2, data4: number.to_be_bytes() }
+}
+
+/// `None` for a filter from version 0.1.0, which has a key that Windows made up.
+fn number_of(key: &GUID) -> Option<u64> {
+    ((key.data1, key.data2, key.data3) == KEYS).then(|| u64::from_be_bytes(key.data4))
+}
+
+/// A random number that also fits where only positive whole numbers do.
+fn new_number() -> Result<u64> {
+    Ok(u64::from_be_bytes(GUID::new().ctx("number the block rule")?.data4) >> 2)
 }
 
 fn gone(rc: u32, what: &str) -> Result<()> {
@@ -96,6 +117,105 @@ impl Pause {
     }
 }
 
+/// Tells about each connection that some rules refuse, at the moment it happens. Windows calls by itself, so
+/// nothing runs in between.
+pub struct Watch {
+    engine: Engine,
+    events: HANDLE,
+    _seen: Box<Seen>,
+}
+
+struct Seen {
+    rules: Vec<u64>,
+    tell: Box<dyn Fn(IpAddr) + Send + Sync>,
+}
+
+// SAFETY: like the session, the subscription is a kernel object that any thread may end.
+unsafe impl Send for Watch {}
+
+impl Watch {
+    /// Hears about TCP connections to port 80 that one of these rules refuses. Administrators may do this, and the
+    /// guard after `guard_may_watch` and `guard_may_read`. `tell` runs on a thread of Windows.
+    pub fn new(numbers: &[u64], tell: impl Fn(IpAddr) + Send + Sync + 'static) -> Result<Self> {
+        let engine = Engine::open()?;
+        // Windows tells about a refusal with the number that it gave to the filter for now.
+        let rules = numbers.iter().map(|n| engine.id_of(*n)).collect::<Result<_>>()?;
+        let seen = Box::new(Seen { rules, tell: Box::new(tell) });
+        let mut conditions = [
+            when(FWPM_CONDITION_NET_EVENT_TYPE, FWP_UINT32, FWP_CONDITION_VALUE0_0 { uint32: FWPM_NET_EVENT_TYPE_CLASSIFY_DROP.0 as u32 }),
+            when(FWPM_CONDITION_IP_PROTOCOL, FWP_UINT8, FWP_CONDITION_VALUE0_0 { uint8: 6 }),
+            when(FWPM_CONDITION_IP_REMOTE_PORT, FWP_UINT16, FWP_CONDITION_VALUE0_0 { uint16: 80 }),
+        ];
+        let mut only = FWPM_NET_EVENT_ENUM_TEMPLATE0 { numFilterConditions: conditions.len() as u32, filterCondition: conditions.as_mut_ptr(), ..Default::default() };
+        let wanted = FWPM_NET_EVENT_SUBSCRIPTION0 { enumTemplate: &mut only, ..Default::default() };
+        let mut events = HANDLE::default();
+        // SAFETY: the description lives until the call returns. The context lives in this object, and `drop` ends the
+        // subscription before it goes.
+        let rc = unsafe { FwpmNetEventSubscribe4(engine.0, &wanted, Some(refused), Some((&raw const *seen).cast()), &mut events) };
+        win32(rc, "tell which connections are refused")?;
+        Ok(Self { engine, events, _seen: seen })
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        // SAFETY: subscribed above and ended once. Windows waits here for a call that is still running.
+        unsafe { FwpmNetEventUnsubscribe0(self.engine.0, self.events) };
+    }
+}
+
+unsafe extern "system" fn refused(context: *mut c_void, event: *const FWPM_NET_EVENT5) {
+    const KNOWN: u32 = FWPM_NET_EVENT_FLAG_IP_VERSION_SET | FWPM_NET_EVENT_FLAG_REMOTE_ADDR_SET;
+    // SAFETY: Windows passes the context of a live subscription and one complete event. Its type and its flags say
+    // which parts of the unions are filled.
+    unsafe {
+        let (seen, e) = (&*context.cast::<Seen>(), &*event);
+        if e.r#type != FWPM_NET_EVENT_TYPE_CLASSIFY_DROP || e.header.flags & KNOWN != KNOWN || !seen.rules.contains(&(*e.Anonymous.classifyDrop).filterId) {
+            return;
+        }
+        let ip = match e.header.ipVersion {
+            FWP_IP_VERSION_V4 => Ipv4Addr::from_bits(e.header.Anonymous2.remoteAddrV4).into(),
+            FWP_IP_VERSION_V6 => Ipv6Addr::from(e.header.Anonymous2.remoteAddrV6.byteArray16).into(),
+            _ => return,
+        };
+        (seen.tell)(ip);
+    }
+}
+
+/// Changes the guard's entry in one of the lists that say who may do what with Windows' filter. Every other entry
+/// stays as it is.
+fn admit_guard(rights: u32, on: bool, read: impl FnOnce(*mut *mut ACL, *mut PSECURITY_DESCRIPTOR) -> u32, write: impl FnOnce(*const ACL) -> u32) -> Result<()> {
+    const WHAT: &str = "let the guard watch the network filter";
+    let (mut old, mut sd, mut new) = (std::ptr::null_mut(), PSECURITY_DESCRIPTOR::default(), std::ptr::null_mut());
+    let mut name = wide(&format!(r"NT SERVICE\{}", crate::service::GUARD));
+    let entry = EXPLICIT_ACCESS_W {
+        grfAccessPermissions: rights,
+        grfAccessMode: if on { GRANT_ACCESS } else { REVOKE_ACCESS },
+        grfInheritance: NO_INHERITANCE,
+        Trustee: TRUSTEE_W { TrusteeForm: TRUSTEE_IS_NAME, TrusteeType: TRUSTEE_IS_UNKNOWN, ptstrName: PWSTR(name.as_mut_ptr()), ..Default::default() },
+    };
+    win32(read(&mut old, &mut sd), WHAT)?;
+    // SAFETY: `old` points into `sd`. Both lists are freed after their last use, each the way its maker asks for.
+    unsafe {
+        let made = win32(SetEntriesInAclW(Some(&[entry]), Some(old), &mut new).0, WHAT);
+        let done = made.and_then(|()| win32(write(new), WHAT));
+        LocalFree(Some(HLOCAL(new.cast())));
+        FwpmFreeMemory0((&raw mut sd.0).cast());
+        done
+    }
+}
+
+/// Lets the guard hear which connections Windows' filter refuses, or takes that right back. Windows keeps it for
+/// administrators and a few services of its own. The guard gets nothing else, and no other program gets anything.
+pub fn guard_may_watch(on: bool) -> Result<()> {
+    let (e, null) = (Engine::open()?, std::ptr::null_mut());
+    let part = DACL_SECURITY_INFORMATION.0;
+    // SAFETY: the pointers are valid for each call.
+    let read = |old, sd| unsafe { FwpmNetEventsGetSecurityInfo0(e.0, part, null, null, old, null.cast(), sd) };
+    let write = |new| unsafe { FwpmNetEventsSetSecurityInfo0(e.0, part, None, None, Some(new), None) };
+    admit_guard(FWPM_ACTRL_SUBSCRIBE, on, read, write)
+}
+
 impl Engine {
     pub fn open() -> Result<Self> {
         Self::with(0)
@@ -138,8 +258,9 @@ impl Engine {
     }
 
     fn add(&self, title: &str, layer: GUID, conditions: &mut [FWPM_FILTER_CONDITION0]) -> Result<u64> {
-        let (mut title, mut provider, mut id) = (wide(title), PROVIDER, 0);
+        let (mut title, mut provider, number) = (wide(title), PROVIDER, new_number()?);
         let mut f = FWPM_FILTER0 {
+            filterKey: key_of(number),
             layerKey: layer,
             subLayerKey: SUBLAYER,
             providerKey: &mut provider,
@@ -151,8 +272,32 @@ impl Engine {
         f.displayData.name = PWSTR(title.as_mut_ptr());
         f.action.r#type = FWP_ACTION_BLOCK;
         // SAFETY: the filter and all it points to live until the call returns.
-        win32(unsafe { FwpmFilterAdd0(self.0, &f, None, Some(&mut id)) }, "add the block rule")?;
-        Ok(id)
+        win32(unsafe { FwpmFilterAdd0(self.0, &f, None, None) }, "add the block rule")?;
+        Ok(number)
+    }
+
+    /// The number that Windows uses for one of LinkDeck's filters until its next start.
+    fn id_of(&self, number: u64) -> Result<u64> {
+        let mut f = std::ptr::null_mut();
+        win32(unsafe { FwpmFilterGetByKey0(self.0, &key_of(number), &mut f) }, "find the block rule")?;
+        // SAFETY: Windows returned one filter, freed right after.
+        unsafe {
+            let id = (*f).filterId;
+            FwpmFreeMemory0((&raw mut f).cast());
+            Ok(id)
+        }
+    }
+
+    /// Lets the guard look at these filters, and do nothing else with them.
+    pub fn guard_may_read(&self, numbers: &[u64]) -> Result<()> {
+        let (part, null) = (DACL_SECURITY_INFORMATION.0, std::ptr::null_mut());
+        for key in numbers.iter().map(|n| key_of(*n)) {
+            // SAFETY: the pointers are valid for each call.
+            let read = |old, sd| unsafe { FwpmFilterGetSecurityInfoByKey0(self.0, Some(&key), part, null, null, old, null.cast(), sd) };
+            let write = |new| unsafe { FwpmFilterSetSecurityInfoByKey0(self.0, Some(&key), part, None, None, Some(new), None) };
+            admit_guard(FWPM_ACTRL_READ, true, read, write)?;
+        }
+        Ok(())
     }
 
     /// Stops new connections of one program in both directions, for IPv4 and IPv6 together.
@@ -166,17 +311,17 @@ impl Engine {
     }
 
     /// Stops these browsers from opening pages without encryption (port 80) on the internet. Everything at home
-    /// stays open, and so does everything in the networks `near` this PC. They are left out of the rule. A second
-    /// rule that lets them through would also let a program through that the person has blocked. Conditions on one
-    /// field are alternatives, and those on different fields must all be true.
-    pub fn block_http(&self, browsers: &[String], near: &[Near]) -> Result<Vec<u64>> {
+    /// stays open, and so does everything in the networks `near` this PC and at the addresses of `sites`. They are
+    /// left out of the rule. A second rule that lets them through would also let a program through that the person
+    /// has blocked. Conditions on one field are alternatives, and those on different fields must all be true.
+    pub fn block_http(&self, browsers: &[String], near: &[Near], sites: &[IpAddr]) -> Result<Vec<u64>> {
         // A browser can be uninstalled at any moment. The others still count.
         let apps: Vec<AppId> = browsers.iter().filter_map(|p| AppId::of(p).ok()).collect();
         if apps.is_empty() {
             return Err(LdError::new(Code::NotFound, "None of these browsers is on this PC any more."));
         }
         let number = |n: u32| FWP_VALUE0 { r#type: FWP_UINT32, Anonymous: FWP_VALUE0_0 { uint32: n } };
-        let (four, six) = internet(near);
+        let (four, six) = internet(near, sites);
         let mut v4: Vec<FWP_RANGE0> = four.iter().map(|(from, to)| FWP_RANGE0 { valueLow: number(from.to_bits()), valueHigh: number(to.to_bits()) }).collect();
         let mut ends: Vec<_> = six.iter().map(|(from, to)| [from, to].map(|a| FWP_BYTE_ARRAY16 { byteArray16: a.octets() })).collect();
         let long = |a: &mut FWP_BYTE_ARRAY16| FWP_VALUE0 { r#type: FWP_BYTE_ARRAY16_TYPE, Anonymous: FWP_VALUE0_0 { byteArray16: a } };
@@ -226,8 +371,9 @@ impl Engine {
         }
     }
 
-    /// The IDs of every rule that carries LinkDeck's provider, also ones no database remembers.
-    pub fn own_rules(&self) -> Result<Vec<u64>> {
+    /// Every filter that carries LinkDeck's provider, also ones no database remembers: the number that Windows
+    /// uses now, and the one that LinkDeck remembers.
+    pub fn own_rules(&self) -> Result<Vec<(u64, u64)>> {
         let mut h = HANDLE::default();
         win32(unsafe { FwpmFilterCreateEnumHandle0(self.0, None, &mut h) }, "list the block rules")?;
         let mut ids = Vec::new();
@@ -240,7 +386,8 @@ impl Engine {
             unsafe {
                 for f in items(list, n) {
                     if (**f).providerKey.as_ref() == Some(&PROVIDER) {
-                        ids.push((**f).filterId);
+                        let id = (**f).filterId;
+                        ids.push((id, number_of(&(**f).filterKey).unwrap_or(id)));
                     }
                 }
                 FwpmFreeMemory0((&raw mut list).cast());
@@ -253,11 +400,11 @@ impl Engine {
         result.map(|()| ids)
     }
 
-    /// Removes rules by ID, but only ones that belong to LinkDeck.
-    pub fn remove(&self, ids: &[u64]) -> Result<()> {
+    /// Removes rules by LinkDeck's own numbers, and never one that belongs to another program.
+    pub fn remove(&self, numbers: &[u64]) -> Result<()> {
         let own = self.own_rules()?;
         self.transaction(|| {
-            for id in ids.iter().filter(|id| own.contains(id)) {
+            for (id, _) in own.iter().filter(|o| numbers.contains(&o.1)) {
                 gone(unsafe { FwpmFilterDeleteById0(self.0, *id) }, "remove the block rule")?;
             }
             Ok(())
@@ -268,7 +415,7 @@ impl Engine {
     pub fn remove_all(&self) -> Result<usize> {
         let own = self.own_rules()?;
         self.transaction(|| {
-            for id in &own {
+            for (id, _) in &own {
                 gone(unsafe { FwpmFilterDeleteById0(self.0, *id) }, "remove the block rule")?;
             }
             // SAFETY: plain deletes by key.

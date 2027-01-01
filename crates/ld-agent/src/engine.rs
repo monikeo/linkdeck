@@ -4,7 +4,7 @@
 
 use crate::server::Out;
 use crate::shared::Shared;
-use crate::{bluetooth, commands, details, network, other, repair, services, wifi};
+use crate::{bluetooth, commands, details, network, other, repair, services, update, wifi};
 use ld_core::bluetooth::{PolicyAction, PolicyGuard};
 use ld_core::command::{BlockTarget, Command, Reply};
 use ld_core::ethernet::{DropCounter, WhenCabled};
@@ -13,7 +13,7 @@ use ld_core::rules::Finding;
 use ld_core::{Code, LdError, Result};
 use ld_ipc::ServerMsg;
 use ld_win::bt::BtEvent;
-use ld_win::system;
+use ld_win::{system, toast};
 use ld_win::tray::{Look, Remote};
 use ld_win::wlan::WlanEvent;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -71,11 +71,23 @@ pub enum Msg {
     /// `shortcut_missing` names a shortcut that another program holds.
     Tray { remote: Remote, shortcut_missing: Option<String> },
     Window { settings: bool, hidden: bool },
-    /// A quiet notice, at most one per `about` and hour.
-    Notice { about: String, title: String, text: String },
+    /// A quiet notice, at most one per `about` and hour. With an offer it has a button.
+    Notice { about: String, title: String, text: String, offer: Option<Offer> },
+    /// Windows could not show a notice with a button, so it is shown without one.
+    Plain { title: String, text: String },
+    /// Somebody pressed the button on a notice.
+    Accepted(Command),
+    /// The question about a new version got no answer. It is asked again after this time.
+    LookAgain(Duration),
     /// Blocking was switched, paused or resumed.
     Blocking { on: bool, paused_until: Option<i64> },
     Quit,
+}
+
+/// What the button on a notice does.
+pub struct Offer {
+    pub label: &'static str,
+    pub command: Command,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -93,6 +105,7 @@ enum Timer {
     Expiry,
     Resume,
     HttpRule,
+    Update,
 }
 
 struct Client {
@@ -108,6 +121,7 @@ struct Job {
     lane: &'static str,
     client: Option<(u64, u32)>,
     name: String,
+    aloud: bool,
 }
 
 /// A command on its way, and who asked for it. LinkDeck itself asks without a client.
@@ -116,6 +130,8 @@ struct Ask {
     command: Command,
     /// The entry of the action list that this command takes back.
     undoes: Option<i64>,
+    /// It began with a notice, so its result is one too.
+    aloud: bool,
 }
 
 #[derive(Default)]
@@ -153,6 +169,7 @@ struct Engine {
     /// The network to return to when the cable is pulled.
     parked: Option<String>,
     when_cabled: WhenCabled,
+    update_check: bool,
     asleep: bool,
     /// The hotspot was on when the PC went to sleep.
     hotspot_slept: bool,
@@ -198,6 +215,7 @@ pub fn run(s: &Arc<Shared>, rx: Receiver<Msg>) {
         wifi_was_up: false,
         parked: None,
         when_cabled: s.settings().when_cabled,
+        update_check: s.settings().update_check,
         asleep: false,
         hotspot_slept: false,
     };
@@ -212,6 +230,7 @@ pub fn run(s: &Arc<Shared>, rx: Receiver<Msg>) {
     e.after(Duration::from_secs(60), Timer::Trim);
     services::forget_lost_rules(s);
     services::follow_guard(s);
+    services::follow_stops(s);
     let own = s.clone();
     system::spawn(move || {
         services::complete_old_rules(&own);
@@ -220,6 +239,10 @@ pub fn run(s: &Arc<Shared>, rx: Receiver<Msg>) {
     if s.settings().http_pages {
         // A browser can have come or gone since the last start.
         e.after(Duration::from_secs(3), Timer::HttpRule);
+    }
+    if e.update_check && !s.careful {
+        // The start of the PC is over by then, and it is online.
+        e.after(Duration::from_secs(120), Timer::Update);
     }
 
     loop {
@@ -293,6 +316,11 @@ impl Engine {
                 let s = self.s.clone();
                 system::spawn(move || services::follow_http(&s));
             }
+            Timer::Update => {
+                self.after(update::OFTEN, Timer::Update);
+                let s = self.s.clone();
+                system::spawn(move || update::daily(&s));
+            }
             Timer::Resume => {
                 // Blocking resumed by itself, in the broker and in the guard.
                 self.blocking(true, None);
@@ -351,8 +379,8 @@ impl Engine {
             Msg::Own(c) => self.start(None, c),
             Msg::Undo { client, id, command } => match command {
                 // Without a rule of the person's own, “Allow” adds an exception. Undoing a block must not.
-                Ok(Command::Unblock { target, seconds: None }) => self.queue(Ask { client, command: Command::BlockEnd { target, only_due: false }, undoes: Some(id) }),
-                Ok(command) => self.queue(Ask { client, command, undoes: Some(id) }),
+                Ok(Command::Unblock { target, seconds: None }) => self.queue(Ask { client, command: Command::BlockEnd { target, only_due: false }, undoes: Some(id), aloud: false }),
+                Ok(command) => self.queue(Ask { client, command, undoes: Some(id), aloud: false }),
                 Err(e) => self.answer(client, Err(e)),
             },
             Msg::Expired { due, next } => {
@@ -383,8 +411,15 @@ impl Engine {
                     }
                 });
             }
-            Msg::Notice { about, title, text } => self.notice(&about, &title, &text),
+            Msg::Notice { about, title, text, offer } => self.notice_with(&about, &title, &text, offer),
+            Msg::Plain { title, text } => self.look(Some((title, text))),
+            Msg::Accepted(command) => self.queue(Ask { client: None, command, undoes: None, aloud: true }),
             Msg::Blocking { on, paused_until } => self.blocking(on, paused_until),
+            Msg::LookAgain(time) => {
+                if self.update_check {
+                    self.after(time, Timer::Update);
+                }
+            }
             Msg::Quit => {}
         }
     }
@@ -512,7 +547,7 @@ impl Engine {
             }
             _ => {}
         }
-        self.queue(Ask { client, command, undoes: None });
+        self.queue(Ask { client, command, undoes: None, aloud: false });
     }
 
     fn queue(&mut self, ask: Ask) {
@@ -542,13 +577,13 @@ impl Engine {
     }
 
     fn launch(&mut self, lane: &'static str, ask: Ask) {
-        let Ask { client, command, undoes } = ask;
+        let Ask { client, command, undoes, aloud } = ask;
         let job = self.next_job;
         self.next_job += 1;
         let debug = format!("{command:?}");
         let name = debug.split([' ', '(', '{']).next().unwrap_or_default().to_string();
         self.after(Duration::from_secs(command.deadline_seconds()), Timer::Deadline(job));
-        self.jobs.insert(job, Job { lane, client, name });
+        self.jobs.insert(job, Job { lane, client, name, aloud });
         let (s, state) = (self.s.clone(), self.state.clone());
         system::spawn(move || {
             let result = commands::run(&s, &state, command, undoes);
@@ -560,9 +595,15 @@ impl Engine {
         // A job that ran out of time was answered already.
         let Some(j) = self.jobs.remove(&job) else { return };
         self.cancel(&Timer::Deadline(job));
+        match &result {
+            Ok(Reply::Done(text)) if j.aloud => self.look(Some(("LinkDeck".into(), text.clone()))),
+            // The person waits for an answer, so neither the hour nor the setting for notices counts.
+            Err(e) if j.aloud => self.look(Some(("LinkDeck could not do that".into(), e.message.clone()))),
+            _ => {}
+        }
         if let Err(e) = &result {
             self.s.log(&format!("{} failed: {} {:?}", j.name, e.code.as_str(), e.windows));
-            if j.client.is_none() && e.code != Code::Cancelled {
+            if j.client.is_none() && !j.aloud && e.code != Code::Cancelled {
                 self.notice(&j.name, "LinkDeck could not do that", &e.message);
             }
         }
@@ -697,9 +738,15 @@ impl Engine {
             }
             // At the start the two lists come one after the other, and only together they say something.
             Event::Loaded(DeviceKind::Wifi | DeviceKind::Ethernet) => self.cable(),
-            Event::Settings(x) if x.when_cabled != self.when_cabled => {
-                self.when_cabled = x.when_cabled;
-                self.cable();
+            Event::Settings(x) => {
+                if x.when_cabled != self.when_cabled {
+                    self.when_cabled = x.when_cabled;
+                    self.cable();
+                }
+                if x.update_check != self.update_check {
+                    self.update_check = x.update_check;
+                    if x.update_check { self.after(Duration::from_secs(1), Timer::Update) } else { self.cancel(&Timer::Update) }
+                }
             }
             Event::LowLatency(l) => {
                 self.s.menu.lock().unwrap().low_latency = l.on;
@@ -961,14 +1008,35 @@ impl Engine {
     }
 
     fn notice(&mut self, about: &str, title: &str, text: &str) {
+        self.notice_with(about, title, text, None);
+    }
+
+    fn notice_with(&mut self, about: &str, title: &str, text: &str, offer: Option<Offer>) {
         let hour = Duration::from_secs(3600);
         self.noticed.retain(|_, t| t.elapsed() < hour);
-        if self.tray.is_none() || self.noticed.contains_key(about) || !self.s.settings().notices {
+        if self.tray.is_none() || self.noticed.contains_key(about) || !self.s.settings().notices || too_many_pages(about, self.noticed.keys()) {
             return;
         }
         self.noticed.insert(about.into(), Instant::now());
-        self.look(Some((title.into(), text.into())));
+        let Some(offer) = offer else { return self.look(Some((title.into(), text.into()))) };
+        let (s, tx) = (self.s.clone(), self.s.sender());
+        let (about, title, text) = (about.to_string(), title.to_string(), text.to_string());
+        // Windows can take a while for the first one.
+        system::spawn(move || {
+            let chosen = move |button: bool| {
+                let _ = tx.send(if button { Msg::Accepted(offer.command.clone()) } else { Msg::Window { settings: false, hidden: false } });
+            };
+            if let Err(e) = toast::show(&about, &title, &text, offer.label, chosen) {
+                s.log(&format!("notice without its button: {}", e.message));
+                s.post(Msg::Plain { title, text });
+            }
+        });
     }
+}
+
+/// A browser with many old pages open must not fill the screen with notices.
+fn too_many_pages<'a>(about: &str, lately: impl Iterator<Item = &'a String>) -> bool {
+    about.starts_with(services::PAGE) && lately.filter(|a| a.starts_with(services::PAGE)).count() >= 5
 }
 
 /// How long to wait before something that should have ended is ended again, in seconds.
@@ -1006,6 +1074,13 @@ pub fn requested(id: &DeviceId) -> Event {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stopped_pages_do_not_fill_the_screen() {
+        let lately: Vec<String> = (0..5).map(|n| format!("page:site{n}.example")).collect();
+        assert!(!too_many_pages("page:x.example", lately[..4].iter()) && too_many_pages("page:x.example", lately.iter()));
+        assert!(!too_many_pages("bt:1", lately.iter()), "other notices do not wait for them");
+    }
 
     #[test]
     fn an_end_is_never_forgotten() {

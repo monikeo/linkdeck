@@ -2,13 +2,14 @@
 //! The broker. Windows starts it when the agent needs an administrator action. It checks who is calling,
 //! checks every value again, asks the person when the action is risky, does it, and exits when idle.
 
+mod update;
 mod work;
 
 use ld_core::{Code, LdError, Result};
 use ld_ipc::broker::{ANSWER_TIME, Action, AdapterChange, Answer, RemoveRules, Request, Response};
 use ld_ipc::{recv, send};
 use ld_win::pipe::{self, Access, Listener, Pipe};
-use ld_win::{netcfg, registry, service, system};
+use ld_win::{netcfg, registry, service, system, wfp};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::Receiver;
@@ -25,6 +26,8 @@ fn main() {
         Some("install") => install(),
         Some("uninstall") => work::uninstall(),
         Some("ask-restore") => ask_restore(),
+        // Only the agent does this, and only after Windows asked for an administrator.
+        Some("update") => update::run(&std::env::args().nth(2).unwrap_or_default(), &std::env::args().nth(3).unwrap_or_default()),
         Some(_) => Err(LdError::new(Code::BadRequest, "Use install or uninstall. LinkDeck starts this program itself when it needs it.")),
     };
     if let Err(e) = result {
@@ -41,6 +44,11 @@ fn install() -> Result<()> {
     let folder = own.parent().ok_or_else(|| LdError::new(Code::Windows, "This program has no folder."))?;
     service::install(folder)?;
     registry::number_install()?;
+    registry::note_version(env!("CARGO_PKG_VERSION"))?;
+    // Blocking works without this. Only the notices about it would be missing.
+    if let Err(e) = wfp::guard_may_watch(true) {
+        println!("LinkDeck cannot tell when a page was stopped. {}", e.message);
+    }
     println!("LinkDeck's services are installed. The guard stays off until you turn it on.");
     Ok(())
 }
@@ -64,6 +72,9 @@ fn serve(stop: Receiver<()>) -> u32 {
     let held = Arc::new(Held::default());
     // An address test that a power cut interrupted ends now.
     held.end_test();
+    if update::sweep_own() {
+        return 0;
+    }
     let callers = Arc::new(AtomicUsize::new(0));
     let (mut last, mut exit) = (Instant::now(), 0);
     loop {

@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::rules::Finding;
 use crate::settings::Settings;
 use crate::text::{clean_name, joined};
+use crate::update::Newer;
 
 /// Stable identity of one physical device, for example `bt:AABBCCDDEEFF` or `usb:{container}`.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -277,6 +278,8 @@ pub enum Event {
     Settings(Box<Settings>),
     /// Every device of this kind was read once, so an empty list means that there are none.
     Loaded(DeviceKind),
+    /// Somebody looked for a new version of LinkDeck.
+    Update(Option<Newer>),
 }
 
 /// A list that is read only when someone looks at it. The agent says that it changed, and a window
@@ -303,6 +306,8 @@ pub struct State {
     pub settings: Settings,
     /// The kinds of device that were read at least once.
     pub loaded: BTreeSet<DeviceKind>,
+    /// A newer LinkDeck than this one.
+    pub update: Option<Newer>,
 }
 
 fn replace<T: PartialEq + Clone>(slot: &mut T, value: &T) -> bool {
@@ -345,6 +350,7 @@ impl State {
             Event::Location { allowed } => self.location_allowed.replace(*allowed) != Some(*allowed),
             Event::Settings(s) => replace(&mut self.settings, s),
             Event::Loaded(kind) => self.loaded.insert(*kind),
+            Event::Update(n) => replace(&mut self.update, n),
         };
         self.seq += u64::from(changed);
         changed

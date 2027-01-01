@@ -3,6 +3,7 @@
 
 use super::*;
 
+const NEW: &str = "\u{E896}";
 const LETTERS: [&str; 26] = ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z"];
 /// Name servers with encrypted lookups that refuse known malware on their side.
 const SERVERS: [(&str, &str); 3] = [("Your network's own", ""), ("Quad9, encrypted", "https://dns.quad9.net/dns-query"), ("Cloudflare, encrypted", "https://cloudflare-dns.com/dns-query")];
@@ -30,7 +31,7 @@ pub fn view(d: &Desk, to: &To) -> Sheet {
     if s.shortcut {
         start.push(choice(d, "Letter", &format!("{} opens LinkDeck.", s.shortcut_text().unwrap_or_default()), shortcut));
     }
-    start.push(toggle(d, to, "notices", "Notices", "Only for a fault you can fix, at most one per device in an hour.", s.notices));
+    start.push(toggle(d, to, "notices", "Notices", "For a fault you can fix, at most one per device in an hour, and for a page that LinkDeck stopped.", s.notices));
 
     let level = BATTERY.iter().position(|(_, v)| *v == s.hotspot_min_battery.to_string()).unwrap_or(2);
     let labels: Vec<&str> = BATTERY.iter().map(|(l, _)| *l).collect();
@@ -56,13 +57,22 @@ pub fn view(d: &Desk, to: &To) -> Sheet {
         row(d, "\u{E74D}", "Delete the history", "Everything stays on this PC. LinkDeck sends nothing about you anywhere.", vec![acting(d, to, Tone::Plain, "Delete", "Delete the history", "history", ask)]),
     ];
 
+    let own = format!("LinkDeck {}", env!("CARGO_PKG_VERSION"));
+    let version = match &d.state.update {
+        Some(n) => {
+            let (about, label) = if n.installs { ("Windows asks for an administrator. Your settings and block rules stay.", "Install") } else { ("Its page has the download and says what is new.", "Open page") };
+            let spoken = format!("{label}, LinkDeck {}", n.version);
+            row(d, NEW, &format!("LinkDeck {} is available", n.version), &format!("You have {}. {about}", env!("CARGO_PKG_VERSION")), vec![act(d, to, Tone::Main, label, &spoken, "update", Command::UpdateGet)])
+        }
+        None => row(d, INFO, &own, "Free software under the GNU General Public License, version 3. No account, no ads, no telemetry.", vec![act(d, to, Tone::Plain, "Check for updates", "Check for a new version of LinkDeck", "update", Command::UpdateCheck)]),
+    };
     let about = vec![
-        v(body(format!("LinkDeck {}", env!("CARGO_PKG_VERSION")))),
-        v(quiet(d, "Free software under the GNU General Public License, version 3. No account, no ads, no telemetry.")),
-        v(quiet(d, "Lists: HaGeZi Threat Intelligence Feeds (GPL-3.0) and DROP by The Spamhaus Project.")),
+        version,
+        toggle(d, to, "update_check", "Look for updates every day", "Asks GitHub, which then sees your internet address and nothing else. LinkDeck installs nothing without your click.", s.update_check),
+        padded(vec![v(quiet(d, "Lists: HaGeZi DNS Blocklists (GPL-3.0) and DROP by The Spamhaus Project."))]),
     ];
     Sheet {
-        main: vec![section("Start and notices", card(start)), section("Hotspot", card(hotspot)), section("Privacy", card(privacy)), section("About", card(vec![padded(about)]))],
+        main: vec![section("Start and notices", card(start)), section("Hotspot", card(hotspot)), section("Privacy", card(privacy)), section("About", card(about))],
         ..Sheet::default()
     }
 }

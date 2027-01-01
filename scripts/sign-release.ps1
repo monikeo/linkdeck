@@ -29,9 +29,9 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Core
-$name = 'LinkDeck releases'
+$keyName = 'LinkDeck releases'
 $repo = 'monikeo/linkdeck'
-$there = [Security.Cryptography.CngKey]::Exists($name)
+$there = [Security.Cryptography.CngKey]::Exists($keyName)
 
 # The last 64 bytes of the public blob are the two numbers that LinkDeck compares with.
 function Get-PublicHalf($key) {
@@ -40,12 +40,12 @@ function Get-PublicHalf($key) {
 }
 
 if ($NewKey) {
-    if ($there) { throw "There is a key called '$name' already. Its public half is $(Get-PublicHalf ([Security.Cryptography.CngKey]::Open($name)))" }
+    if ($there) { throw "There is a key called '$keyName' already. Its public half is $(Get-PublicHalf ([Security.Cryptography.CngKey]::Open($keyName)))" }
     $how = New-Object Security.Cryptography.CngKeyCreationParameters
     $how.KeyUsage = [Security.Cryptography.CngKeyUsages]::Signing
     $how.ExportPolicy = [Security.Cryptography.CngExportPolicies]::None
-    $how.UIPolicy = New-Object Security.Cryptography.CngUIPolicy([Security.Cryptography.CngUIProtectionLevels]::ProtectKey, $name, 'Signs new versions of LinkDeck.')
-    $key = [Security.Cryptography.CngKey]::Create([Security.Cryptography.CngAlgorithm]::ECDsaP256, $name, $how)
+    $how.UIPolicy = New-Object Security.Cryptography.CngUIPolicy([Security.Cryptography.CngUIProtectionLevels]::ProtectKey, $keyName, 'Signs new versions of LinkDeck.')
+    $key = [Security.Cryptography.CngKey]::Create([Security.Cryptography.CngAlgorithm]::ECDsaP256, $keyName, $how)
     Write-Output 'The key is made. Put this public half into KEY in crates\ld-core\src\update.rs:'
     Write-Output (Get-PublicHalf $key)
     return
@@ -77,7 +77,7 @@ try {
         gh attestation verify $zip --repo $repo --source-ref "refs/tags/$Tag" --source-digest $commit --signer-workflow "$repo/.github/workflows/release.yml" | Out-Null
         if ($LASTEXITCODE) { throw "GitHub does not confirm that it built $name from commit $commit." }
     }
-    $signer = New-Object Security.Cryptography.ECDsaCng([Security.Cryptography.CngKey]::Open($name))
+    $signer = New-Object Security.Cryptography.ECDsaCng([Security.Cryptography.CngKey]::Open($keyName))
     $signer.HashAlgorithm = [Security.Cryptography.CngAlgorithm]::Sha256
     $signature = Join-Path $folder 'SHA256SUMS.txt.sig'
     [IO.File]::WriteAllBytes($signature, $signer.SignData($list))

@@ -15,7 +15,7 @@ Wi-Fi, Bluetooth, USB, Ethernet, sound, traffic and blocking in one place on Win
 - **Ethernet:** addresses, a warning for slow links, and settings per network that go back by themselves if they cut the connection.
 - **Traffic:** what each program sends and receives now and in the last 30 days, with a warning for unsigned newcomers.
 - **Blocking:** programs, addresses and websites, and whatever else you choose: ads and trackers, adult sites (18+), gambling sites, social media, scam and malware sites, and pages without encryption (HTTP). Safe search and a limit for YouTube are there too. Each has its own switch and is off at first, and your own exceptions always win. When LinkDeck stops a page without encryption, a notice says so and has a button to allow that website.
-- **Updates:** LinkDeck looks for a new version when you ask, or every day if you want that.
+- **Updates:** LinkDeck looks for a new version when you ask, or every day if you want that, and installs it after a click.
 - **Health:** faults with their cause and a Fix button, a journal of driver changes, and undo.
 - **Repairs itself:** website blocking that another program switched off comes back, and so does LinkDeck after a crash.
 - **Displays, mobile data, cameras, NFC, USB4 and card readers** are listed with their details.
@@ -110,7 +110,7 @@ Display scaling at 100, 150 and 200%, text size at 200%, a contrast theme, and a
 - Opening the line to Windows' Wi-Fi service again after that service restarts, a Bluetooth stick that is plugged in or pulled out, and Wi-Fi that makes room for a cable. The decisions behind them have automatic tests where possible
 - The lists of ads, adult sites and ways around, safe search and the YouTube limit in daily use. In the installed copy they worked for half a minute on 1 January 2027
 - Whether Firefox gives up its own encrypted lookups when "Ways around blocking" is on
-- Installing an update from the window. The signature, the check of the files and the exchange of a running program have automatic tests. The whole way needs a signed release, and there is none yet
+- Installing an update from the window. The signature, the check of the files and the exchange of a running program have automatic tests. Version 0.2.0 is the first one that can do it, so the whole way can only be tried with the version after it
 - The list of social media in an installed copy, and the one of gambling sites for longer than half a minute
 - The Mica background, because the test PC has transparency effects turned off
 - Seven days without a restart

@@ -132,7 +132,6 @@ Where the program differs from the design document, or fills a gap in it. One sh
 
 ## Not built yet
 
-- The key for updates. Until the maintainer makes it with `scripts\sign-release.ps1 -NewKey` and puts its public half into the source, LinkDeck tells about a new version and opens its page.
 - A password for the blocking switches. It would need a second Windows account to mean anything.
 - Automation rules, showing a saved Wi-Fi password after Windows Hello, sound routing per app, and the active Bluetooth codec. The design plans them for later or as experiments.
 

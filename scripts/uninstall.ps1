@@ -42,7 +42,7 @@ if (Test-Path $broker) {
 }
 
 foreach ($try in 1..20) {
-    $busy = @(Get-Process | Where-Object { $_.Path -and $_.Path.StartsWith("$folder\", 'OrdinalIgnoreCase') })
+    $busy = @(Get-Process ld, 'ld-*' -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith("$folder\", 'OrdinalIgnoreCase') })
     if (-not $busy) { break }
     Start-Sleep -Milliseconds 250
 }

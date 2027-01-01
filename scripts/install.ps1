@@ -80,7 +80,8 @@ try {
     }
     $busy = @()
     foreach ($try in 1..20) {
-        $busy = @(Get-Process | Where-Object { $_.Path -and $_.Path.StartsWith("$folder\", 'OrdinalIgnoreCase') })
+        # Only ours: the path of every program on the PC takes seconds, and websites do not open meanwhile.
+        $busy = @(Get-Process ld, 'ld-*' -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith("$folder\", 'OrdinalIgnoreCase') })
         if (-not $busy) { break }
         Start-Sleep -Milliseconds 250
     }

@@ -445,7 +445,7 @@ fn answer(shared: &Shared, c: Command) -> Result<Reply> {
         C::UpdateCheck => {
             let found = Newer { version: "0.9.0".into(), installs: true };
             w.event(Event::Update(Some(found)));
-            done("LinkDeck 0.9.0 is available. You have 0.2.0.".into())
+            done(concat!("LinkDeck 0.9.0 is available. You have ", env!("CARGO_PKG_VERSION"), ".").into())
         }
         C::GuardSet { traffic, websites } => {
             w.settings(|s| (s.traffic, s.websites) = (traffic, websites));
